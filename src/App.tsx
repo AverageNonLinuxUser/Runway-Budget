@@ -1,0 +1,788 @@
+import { useEffect, useRef, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import {
+  Plus,
+  RefreshCw,
+  ArrowRightLeft,
+  Undo2,
+  Calendar,
+  Trash2,
+  Wallet,
+  BarChart3,
+  Settings,
+} from 'lucide-react';
+import {
+  db,
+  DEFAULT_TAGS,
+  requestPersistence,
+  type Account,
+  type AppSettings,
+  type Transaction,
+  type TxType,
+} from './db/schema';
+import {
+  addTransaction,
+  deleteTransaction,
+  refreshTodaySnapshot,
+  restoreTransaction,
+  syncActualBalances,
+  updateTransaction,
+} from './db/repository';
+import {
+  computeBalances,
+  daysBetweenInclusive,
+  getLocalDateString,
+} from './logic/allowance';
+import { StatsView } from './components/StatsView';
+import { ConfigsView } from './components/ConfigsView';
+
+export default function App() {
+  const today = getLocalDateString();
+  const yesterday = getLocalDateString(-1);
+  const twoDaysAgo = getLocalDateString(-2);
+
+  const activeCycle = useLiveQuery(async () => {
+    const cycle = await db.cycles.where('status').equals('active').first();
+    return cycle ?? null;
+  });
+
+  const appSettings = useLiveQuery(async (): Promise<AppSettings> => {
+    const saved = await db.settings.get('default');
+    return (
+      saved ?? {
+        id: 'default',
+        tags: DEFAULT_TAGS,
+        defaultAccount: 'on_hand',
+      }
+    );
+  });
+
+  const transactions = useLiveQuery(
+    () =>
+      activeCycle
+        ? db.transactions
+            .where('cycleId')
+            .equals(activeCycle.id)
+            .reverse()
+            .sortBy('createdAt')
+        : [],
+    [activeCycle?.id]
+  );
+
+  const todaySnapshot = useLiveQuery(() => db.dailySnapshots.get(today), [today]);
+
+  // Navigation & Modals
+  const [activeTab, setActiveTab] = useState<'cockpit' | 'stats' | 'configs'>(
+    'cockpit'
+  );
+  const [logOpen, setLogOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [toastBanner, setToastBanner] = useState<{
+    label: string;
+    undo?: () => Promise<void>;
+  } | null>(null);
+
+  // Quick-Log / Edit Form State
+  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [txType, setTxType] = useState<TxType>('spend');
+  const [account, setAccount] = useState<Account>('on_hand');
+  const [amount, setAmount] = useState('');
+  const [note, setNote] = useState('');
+  const [effectiveDate, setEffectiveDate] = useState(today);
+  const [tag, setTag] = useState('');
+  const [incomeAffectsBudget, setIncomeAffectsBudget] = useState(false);
+  const dateInputRef = useRef<HTMLInputElement>(null);
+
+  // Sync Form State
+  const [syncCash, setSyncCash] = useState('');
+  const [syncBank, setSyncBank] = useState('');
+  const [syncDeductsBudget, setSyncDeductsBudget] = useState(true);
+
+  // Initial Cycle Setup State
+  const [initBudget, setInitBudget] = useState('3000');
+  const [initCash, setInitCash] = useState('500');
+  const [initBank, setInitBank] = useState('10000');
+  const [endDate, setEndDate] = useState(getLocalDateString(14));
+
+  useEffect(() => {
+    requestPersistence();
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('action') === 'log') {
+      const acc = params.get('account') as Account | null;
+      openNewLog(acc === 'on_hand' || acc === 'bank' ? acc : undefined);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeCycle && !todaySnapshot) {
+      refreshTodaySnapshot(activeCycle);
+    }
+  }, [activeCycle, todaySnapshot]);
+
+  const showToast = (label: string, undo?: () => Promise<void>) => {
+    setToastBanner({ label, undo });
+    setTimeout(() => {
+      setToastBanner((curr) => (curr?.label === label ? null : curr));
+    }, 5000);
+  };
+
+  const openNewLog = (presetAccount?: Account) => {
+    setEditingTx(null);
+    setConfirmDelete(false);
+    setTxType('spend');
+    setAccount(presetAccount ?? appSettings?.defaultAccount ?? 'on_hand');
+    setAmount('');
+    setNote('');
+    setEffectiveDate(today);
+    setTag('');
+    setIncomeAffectsBudget(false);
+    setLogOpen(true);
+  };
+
+  const openEditLog = (tx: Transaction) => {
+    setEditingTx(tx);
+    setConfirmDelete(false);
+    setTxType(tx.type === 'sync_adjustment' ? 'spend' : tx.type);
+    setAccount(tx.account);
+    setAmount(String(Math.abs(tx.amount)));
+    setNote(tx.note ?? '');
+    setEffectiveDate(tx.effectiveDate);
+    setTag(tx.tag ?? '');
+    setIncomeAffectsBudget(Boolean(tx.affectsBudget));
+    setLogOpen(true);
+  };
+
+  // 1. First-Run Cycle Setup Screen
+  if (activeCycle === undefined || appSettings === undefined) return null;
+  if (!activeCycle) {
+    const startCycle = async (e: React.FormEvent) => {
+      e.preventDefault();
+      const cycle = {
+        id: crypto.randomUUID(),
+        startDate: today,
+        endDate,
+        totalBudget: Number(initBudget) || 0,
+        initialOnHand: Number(initCash) || 0,
+        initialBank: Number(initBank) || 0,
+        bufferPercent: 0,
+        status: 'active' as const,
+      };
+      await db.cycles.add(cycle);
+      await refreshTodaySnapshot(cycle);
+    };
+
+    return (
+      <div className="min-h-[100dvh] bg-slate-950 text-slate-100 p-6 flex flex-col justify-center max-w-md mx-auto">
+        <h1 className="text-2xl font-bold mb-2">Start Budget Cycle</h1>
+        <p className="text-xs text-slate-400 mb-6">
+          Set your spending cap separately from your actual bank and cash
+          balances.
+        </p>
+        <form onSubmit={startCycle} className="space-y-4">
+          <label className="block">
+            <span className="text-sm font-medium text-emerald-400">
+              Cycle Spending Budget (฿)
+            </span>
+            <input
+              type="number"
+              inputMode="decimal"
+              value={initBudget}
+              onChange={(e) => setInitBudget(e.target.value)}
+              className="mt-1 w-full rounded-xl bg-slate-900 border border-emerald-500/40 p-3 text-lg"
+            />
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-xs text-slate-400">On-Hand Cash (฿)</span>
+              <input
+                type="number"
+                inputMode="decimal"
+                value={initCash}
+                onChange={(e) => setInitCash(e.target.value)}
+                className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-base"
+              />
+            </label>
+            <label className="block">
+              <span className="text-xs text-slate-400">Bank Account (฿)</span>
+              <input
+                type="number"
+                inputMode="decimal"
+                value={initBank}
+                onChange={(e) => setInitBank(e.target.value)}
+                className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-base"
+              />
+            </label>
+          </div>
+          <label className="block">
+            <span className="text-sm text-slate-400">Deadline Date</span>
+            <input
+              type="date"
+              value={endDate}
+              min={today}
+              onChange={(e) => setEndDate(e.target.value)}
+              className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-lg"
+            />
+          </label>
+          <button
+            type="submit"
+            className="w-full py-3.5 rounded-xl bg-emerald-500 text-slate-950 font-semibold text-lg"
+          >
+            Start Runway
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  // 2. Derived Metrics
+  const txs = transactions ?? [];
+  const balances = computeBalances(activeCycle, txs);
+  const lockedAllowance = todaySnapshot?.lockedAllowance ?? 0;
+  const spentToday = txs
+    .filter((t) => t.type === 'spend' && t.effectiveDate === today)
+    .reduce((sum, t) => sum + t.amount, 0);
+  const leftToday = lockedAllowance - spentToday;
+  const remainingDays = daysBetweenInclusive(today, activeCycle.endDate);
+  const cycleBudgetCap =
+    activeCycle.totalBudget ??
+    activeCycle.initialOnHand + activeCycle.initialBank;
+
+  const paceColor =
+    leftToday < 0
+      ? 'text-rose-400'
+      : spentToday >= lockedAllowance * 0.8
+        ? 'text-amber-400'
+        : 'text-emerald-400';
+
+  const formatDateBadge = (iso: string) => {
+    if (iso === today) return 'Today';
+    if (iso === yesterday) return 'Yesterday';
+    if (iso === twoDaysAgo) return '2 days ago';
+    const [, m, d] = iso.split('-');
+    return `${d}/${m}`;
+  };
+
+  const handleSaveLog = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const num = Number(amount);
+    if (!num || num <= 0) return;
+
+    const payload = {
+      type: txType,
+      amount: num,
+      account,
+      toAccount:
+        txType === 'transfer'
+          ? account === 'bank'
+            ? ('on_hand' as Account)
+            : ('bank' as Account)
+          : undefined,
+      affectsBudget:
+        txType === 'spend'
+          ? true
+          : txType === 'income'
+            ? incomeAffectsBudget
+            : false,
+      tag: tag || undefined,
+      note: note.trim() || undefined,
+      effectiveDate,
+    };
+
+    if (editingTx) {
+      const previousCopy = { ...editingTx };
+      await updateTransaction(activeCycle, editingTx.id, payload);
+      setLogOpen(false);
+      showToast('Entry updated', () =>
+        restoreTransaction(activeCycle, previousCopy)
+      );
+    } else {
+      const id = await addTransaction(activeCycle, payload);
+      setLogOpen(false);
+      showToast('Entry logged', async () => {
+        await deleteTransaction(activeCycle, id);
+      });
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!editingTx) return;
+    if (!confirmDelete) {
+      setConfirmDelete(true);
+      return;
+    }
+    const deletedCopy = await deleteTransaction(activeCycle, editingTx.id);
+    setLogOpen(false);
+    if (deletedCopy) {
+      showToast('Entry deleted', () =>
+        restoreTransaction(activeCycle, deletedCopy)
+      );
+    }
+  };
+
+  const handleSync = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await syncActualBalances(
+      activeCycle,
+      Number(syncCash) || 0,
+      Number(syncBank) || 0,
+      syncDeductsBudget
+    );
+    setSyncOpen(false);
+    showToast('Balances synced');
+  };
+
+  const isCustomDate =
+    effectiveDate !== today &&
+    effectiveDate !== yesterday &&
+    effectiveDate !== twoDaysAgo;
+
+  return (
+    <div className="min-h-[100dvh] bg-slate-950 text-slate-100 flex flex-col max-w-md mx-auto">
+      <main className="flex-1 p-5 pb-28 space-y-5">
+        {/* Top 3-Tab Switcher */}
+        <nav className="grid grid-cols-3 gap-1 bg-slate-900 border border-slate-800 p-1 rounded-2xl">
+          <button
+            type="button"
+            onClick={() => setActiveTab('cockpit')}
+            className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+              activeTab === 'cockpit'
+                ? 'bg-slate-800 text-white'
+                : 'text-slate-400'
+            }`}
+          >
+            <Wallet className="w-3.5 h-3.5" /> Cockpit
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('stats')}
+            className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+              activeTab === 'stats'
+                ? 'bg-slate-800 text-white'
+                : 'text-slate-400'
+            }`}
+          >
+            <BarChart3 className="w-3.5 h-3.5" /> Stats
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('configs')}
+            className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+              activeTab === 'configs'
+                ? 'bg-slate-800 text-white'
+                : 'text-slate-400'
+            }`}
+          >
+            <Settings className="w-3.5 h-3.5" /> Configs
+          </button>
+        </nav>
+
+        {activeTab === 'stats' ? (
+          <StatsView
+            cycle={activeCycle}
+            transactions={txs}
+            lockedAllowance={lockedAllowance}
+          />
+        ) : activeTab === 'configs' ? (
+          <ConfigsView
+            cycle={activeCycle}
+            currentOnHand={balances.onHand}
+            currentBank={balances.bank}
+            settings={appSettings}
+            onNotify={(msg) => showToast(msg)}
+          />
+        ) : (
+          <>
+            {/* Hero Card */}
+            <section className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center">
+              <p className="text-xs uppercase tracking-wider text-slate-400">
+                Left Today
+              </p>
+              <p className={`text-5xl font-bold tabular-nums mt-1 ${paceColor}`}>
+                ฿{leftToday.toLocaleString()}
+              </p>
+              <p className="text-sm text-slate-400 mt-2">
+                Morning limit: ฿{lockedAllowance.toLocaleString()} •{' '}
+                {remainingDays} days left
+              </p>
+              <p className="text-xs text-slate-500 mt-1">
+                Budget left: ฿
+                {Math.max(0, balances.remainingBudget).toLocaleString()} of ฿
+                {cycleBudgetCap.toLocaleString()}
+              </p>
+            </section>
+
+            {/* Dual Account Cards (Independent Real Balances) */}
+            <section className="grid grid-cols-2 gap-3">
+              <button
+                onClick={() => {
+                  setSyncCash(String(balances.onHand));
+                  setSyncBank(String(balances.bank));
+                  setSyncOpen(true);
+                }}
+                className="rounded-2xl bg-slate-900 border border-slate-800 p-4 text-left active:scale-[0.98]"
+              >
+                <p className="text-xs text-slate-400">ON-HAND CASH</p>
+                <p className="text-xl font-semibold tabular-nums mt-1">
+                  ฿{balances.onHand.toLocaleString()}
+                </p>
+              </button>
+              <button
+                onClick={() => {
+                  setSyncCash(String(balances.onHand));
+                  setSyncBank(String(balances.bank));
+                  setSyncOpen(true);
+                }}
+                className="rounded-2xl bg-slate-900 border border-slate-800 p-4 text-left active:scale-[0.98]"
+              >
+                <p className="text-xs text-slate-400">BANK ACCOUNT</p>
+                <p className="text-xl font-semibold tabular-nums mt-1">
+                  ฿{balances.bank.toLocaleString()}
+                </p>
+              </button>
+            </section>
+
+            {/* Recent Activity */}
+            <section>
+              <div className="flex items-center justify-between mb-2">
+                <h2 className="text-xs uppercase tracking-wider text-slate-500">
+                  Recent Activity
+                </h2>
+                <span className="text-[11px] text-slate-500">Tap to edit</span>
+              </div>
+              <div className="space-y-2">
+                {txs.slice(0, 15).map((tx) => (
+                  <button
+                    key={tx.id}
+                    type="button"
+                    onClick={() => openEditLog(tx)}
+                    className="w-full text-left flex items-center justify-between rounded-xl bg-slate-900/70 hover:bg-slate-900 border border-transparent hover:border-slate-800 px-4 py-3 text-sm transition active:scale-[0.99]"
+                  >
+                    <div className="min-w-0 pr-3">
+                      <p className="font-medium capitalize truncate">
+                        {tx.note || tx.tag || tx.type.replace('_', ' ')}
+                      </p>
+                      <p className="text-xs text-slate-400 truncate">
+                        {formatDateBadge(tx.effectiveDate)} •{' '}
+                        {tx.account === 'on_hand' ? 'Cash' : 'Bank'}
+                        {tx.note && tx.tag ? ` • ${tx.tag}` : ''}
+                      </p>
+                    </div>
+                    <span
+                      className={`font-semibold tabular-nums shrink-0 ${
+                        tx.type === 'spend'
+                          ? 'text-rose-300'
+                          : 'text-emerald-300'
+                      }`}
+                    >
+                      {tx.type === 'spend'
+                        ? '-'
+                        : tx.type === 'transfer'
+                          ? '⇄ '
+                          : '+'}
+                      ฿{Math.abs(tx.amount).toLocaleString()}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          </>
+        )}
+      </main>
+
+      {/* Toast / Undo Banner */}
+      {toastBanner && (
+        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 w-[90%] max-w-sm bg-slate-800 border border-slate-700 rounded-xl px-4 py-3 flex items-center justify-between shadow-lg z-40">
+          <span className="text-sm">{toastBanner.label}</span>
+          {toastBanner.undo && (
+            <button
+              onClick={async () => {
+                await toastBanner.undo?.();
+                setToastBanner(null);
+              }}
+              className="flex items-center gap-1.5 text-emerald-400 font-semibold text-sm"
+            >
+              <Undo2 className="w-4 h-4" /> Undo
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Thumb-Zone Bottom Bar */}
+      <footer className="fixed bottom-0 inset-x-0 bg-slate-950/90 backdrop-blur border-t border-slate-800 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] max-w-md mx-auto flex gap-3">
+        <button
+          onClick={() => {
+            setSyncCash(String(balances.onHand));
+            setSyncBank(String(balances.bank));
+            setSyncOpen(true);
+          }}
+          className="h-14 w-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-300"
+          aria-label="Sync Accounts"
+        >
+          <RefreshCw className="w-5 h-5" />
+        </button>
+        <button
+          onClick={() => openNewLog()}
+          className="flex-1 h-14 rounded-2xl bg-emerald-500 text-slate-950 font-bold text-lg flex items-center justify-center gap-2 active:scale-[0.98]"
+        >
+          <Plus className="w-6 h-6" /> Log
+        </button>
+      </footer>
+
+      {/* Quick-Log & Edit Bottom Sheet */}
+      {logOpen && (
+        <div className="fixed inset-0 bg-black/60 flex items-end justify-center z-50">
+          <form
+            onSubmit={handleSaveLog}
+            className="w-full max-w-md bg-slate-900 rounded-t-3xl p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                {editingTx ? 'Edit Entry' : 'New Entry'}
+              </span>
+              {editingTx && (
+                <button
+                  type="button"
+                  onClick={handleDelete}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                    confirmDelete
+                      ? 'bg-rose-500 text-white'
+                      : 'bg-rose-500/15 text-rose-300'
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {confirmDelete ? 'Tap again to delete' : 'Delete'}
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 bg-slate-950 p-1 rounded-xl">
+              {(['spend', 'transfer', 'income'] as TxType[]).map((mode) => (
+                <button
+                  type="button"
+                  key={mode}
+                  onClick={() => setTxType(mode)}
+                  className={`py-2.5 rounded-lg text-sm font-semibold capitalize ${
+                    txType === mode
+                      ? 'bg-slate-800 text-white'
+                      : 'text-slate-400'
+                  }`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+
+            <input
+              type="number"
+              inputMode="decimal"
+              autoFocus={!editingTx}
+              placeholder="฿ 0"
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              className="w-full text-center text-4xl font-bold tabular-nums bg-transparent border-b border-slate-800 py-2 focus:outline-none focus:border-emerald-500"
+            />
+
+            <input
+              type="text"
+              placeholder="Add a note (e.g., Lunch, BTS top-up)..."
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              maxLength={80}
+              className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2.5 text-sm placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+            />
+
+            {txType === 'transfer' ? (
+              <button
+                type="button"
+                onClick={() =>
+                  setAccount(account === 'bank' ? 'on_hand' : 'bank')
+                }
+                className="w-full h-12 rounded-xl bg-slate-800 flex items-center justify-center gap-2 font-medium"
+              >
+                <span>{account === 'bank' ? 'Bank' : 'On-Hand Cash'}</span>
+                <ArrowRightLeft className="w-4 h-4 text-emerald-400" />
+                <span>{account === 'bank' ? 'On-Hand Cash' : 'Bank'}</span>
+              </button>
+            ) : (
+              <div className="grid grid-cols-2 gap-2">
+                {(['on_hand', 'bank'] as Account[]).map((acc) => (
+                  <button
+                    type="button"
+                    key={acc}
+                    onClick={() => setAccount(acc)}
+                    className={`h-12 rounded-xl font-medium border ${
+                      account === acc
+                        ? 'bg-emerald-500/20 border-emerald-500 text-emerald-300'
+                        : 'bg-slate-950 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {acc === 'on_hand' ? 'On-Hand Cash' : 'Bank Account'}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {txType === 'income' && (
+              <label className="flex items-center gap-2.5 text-xs text-slate-300 px-1">
+                <input
+                  type="checkbox"
+                  checked={incomeAffectsBudget}
+                  onChange={(e) => setIncomeAffectsBudget(e.target.checked)}
+                  className="accent-emerald-500 w-4 h-4"
+                />
+                Also add this amount to my spending budget
+              </label>
+            )}
+
+            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              {[
+                { label: 'Today', value: today },
+                { label: 'Yesterday', value: yesterday },
+                { label: '2 days ago', value: twoDaysAgo },
+              ].map((d) => (
+                <button
+                  type="button"
+                  key={d.value}
+                  onClick={() => setEffectiveDate(d.value)}
+                  className={`px-3 py-1.5 rounded-full text-xs font-medium shrink-0 ${
+                    effectiveDate === d.value
+                      ? 'bg-slate-200 text-slate-950'
+                      : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  {d.label}
+                </button>
+              ))}
+
+              <button
+                type="button"
+                onClick={() => dateInputRef.current?.showPicker?.()}
+                className={`px-3 py-1.5 rounded-full text-xs font-medium shrink-0 flex items-center gap-1.5 relative ${
+                  isCustomDate
+                    ? 'bg-slate-200 text-slate-950'
+                    : 'bg-slate-800 text-slate-300'
+                }`}
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                <span>
+                  {isCustomDate ? formatDateBadge(effectiveDate) : 'Pick date'}
+                </span>
+                <input
+                  ref={dateInputRef}
+                  type="date"
+                  value={effectiveDate}
+                  min={activeCycle.startDate}
+                  max={today}
+                  onChange={(e) => {
+                    if (e.target.value) setEffectiveDate(e.target.value);
+                  }}
+                  className="absolute inset-0 opacity-0 cursor-pointer"
+                  aria-label="Pick past date"
+                />
+              </button>
+            </div>
+
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {appSettings.tags.map((t) => (
+                <button
+                  type="button"
+                  key={t}
+                  onClick={() => setTag(tag === t ? '' : t)}
+                  className={`px-3 py-1.5 rounded-full text-xs font-medium shrink-0 ${
+                    tag === t
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  {t}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setLogOpen(false)}
+                className="flex-1 h-12 rounded-xl bg-slate-800 font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="flex-2 h-12 rounded-xl bg-emerald-500 text-slate-950 font-bold"
+              >
+                {editingTx ? 'Save Changes' : 'Save'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Two-Account Balance Sync Modal */}
+      {syncOpen && (
+        <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-5 z-50">
+          <form
+            onSubmit={handleSync}
+            className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4"
+          >
+            <h2 className="text-lg font-bold">Sync Actual Balances</h2>
+            <p className="text-xs text-slate-400">
+              Update what you actually have in your wallet and bank app right
+              now.
+            </p>
+            <label className="block">
+              <span className="text-xs text-slate-400">Wallet Cash (฿)</span>
+              <input
+                type="number"
+                inputMode="decimal"
+                value={syncCash}
+                onChange={(e) => setSyncCash(e.target.value)}
+                className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 p-3 text-lg tabular-nums"
+              />
+            </label>
+            <label className="block">
+              <span className="text-xs text-slate-400">
+                Bank App Balance (฿)
+              </span>
+              <input
+                type="number"
+                inputMode="decimal"
+                value={syncBank}
+                onChange={(e) => setSyncBank(e.target.value)}
+                className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 p-3 text-lg tabular-nums"
+              />
+            </label>
+            <label className="flex items-start gap-2.5 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={syncDeductsBudget}
+                onChange={(e) => setSyncDeductsBudget(e.target.checked)}
+                className="accent-emerald-500 w-4 h-4 mt-0.5"
+              />
+              <span>
+                Deduct missing cash/bank difference from my spending budget
+                (recommended if you forgot to log purchases)
+              </span>
+            </label>
+            <div className="flex gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setSyncOpen(false)}
+                className="flex-1 h-12 rounded-xl bg-slate-800 font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="flex-1 h-12 rounded-xl bg-emerald-500 text-slate-950 font-bold"
+              >
+                Update
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
