@@ -341,4 +341,66 @@ describe('repository integration', () => {
     expect(restored?.affectsBudget).toBe(false);
     expect((await db.dailySnapshots.get('2026-12-05'))?.lockedAllowance).toBe(300);
   });
+
+  it('allows setting and editing cycle startDate while clamping future startDate and endDate < startDate', async () => {
+    // 1. Start a cycle with an explicit earlier startDate
+    await startNewCycle(null, {
+      totalBudget: 3000,
+      startDate: '2026-12-01',
+      endDate: '2026-12-14',
+      initialOnHand: 500,
+      initialBank: 5000,
+      bufferPercent: 0,
+    });
+    const first = (await db.cycles.where('status').equals('active').first())!;
+    expect(first.startDate).toBe('2026-12-01');
+
+    // 2. Simulate accidentally starting a new cycle with a future startDate -> clamped to today (2026-12-05)
+    await startNewCycle(first, {
+      totalBudget: 3000,
+      startDate: '2026-12-20',
+      endDate: '2026-12-14',
+      initialOnHand: 500,
+      initialBank: 5000,
+      bufferPercent: 0,
+    });
+    const accidental = (await db.cycles
+      .where('status')
+      .equals('active')
+      .first())!;
+    expect(accidental.startDate).toBe('2026-12-05');
+
+    // 3. Edit startDate back to 2026-12-01 via updateCycleConfig
+    await updateCycleConfig(accidental.id, {
+      totalBudget: 3000,
+      startDate: '2026-12-01',
+      endDate: '2026-12-14',
+      bufferPercent: 0,
+    });
+    const fixed = (await db.cycles.get(accidental.id))!;
+    expect(fixed.startDate).toBe('2026-12-01');
+    expect(fixed.endDate).toBe('2026-12-14');
+
+    // 4. Attempting to set endDate earlier than startDate clamps endDate to startDate so backups remain valid
+    await updateCycleConfig(accidental.id, {
+      totalBudget: 3000,
+      startDate: '2026-12-03',
+      endDate: '2026-12-01',
+      bufferPercent: 0,
+    });
+    const clamped = (await db.cycles.get(accidental.id))!;
+    expect(clamped.startDate).toBe('2026-12-03');
+    expect(clamped.endDate).toBe('2026-12-03');
+
+    // Ensure exported backup validates cleanly
+    const backup = await exportBackupJSON();
+    await factoryResetAllData();
+    await importBackupJSON(backup);
+    const reimported = (await db.cycles
+      .where('status')
+      .equals('active')
+      .first())!;
+    expect(reimported.startDate).toBe('2026-12-03');
+    expect(reimported.endDate).toBe('2026-12-03');
+  });
 });

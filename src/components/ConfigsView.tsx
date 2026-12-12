@@ -62,12 +62,14 @@ export function ConfigsView({
         roundCurrency(cycle.initialOnHand + cycle.initialBank)
     )
   );
+  const [startDate, setStartDate] = useState(cycle.startDate);
   const [endDate, setEndDate] = useState(cycle.endDate);
   const [bufferPercent, setBufferPercent] = useState(cycle.bufferPercent);
 
   // New Cycle Modal
   const [newCycleOpen, setNewCycleOpen] = useState(false);
   const [newBudget, setNewBudget] = useState('3000');
+  const [newStartDate, setNewStartDate] = useState(today);
   const [newEndDate, setNewEndDate] = useState(() => getLocalDateString(14));
   const [carryOverBalances, setCarryOverBalances] = useState(true);
   const [newCash, setNewCash] = useState(String(Math.max(0, currentOnHand)));
@@ -135,6 +137,7 @@ export function ConfigsView({
       const parsedBudget = Math.max(0, roundCurrency(Number(totalBudget) || 0));
       await updateCycleConfig(cycle.id, {
         totalBudget: parsedBudget,
+        startDate,
         endDate,
         bufferPercent,
       });
@@ -210,9 +213,12 @@ export function ConfigsView({
   const handleCreateNewCycle = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const safeNewStart = newStartDate > today ? today : newStartDate;
+      const safeNewEnd = newEndDate < safeNewStart ? safeNewStart : newEndDate;
       await startNewCycle(cycle, {
         totalBudget: Math.max(0, roundCurrency(Number(newBudget) || 0)),
-        endDate: newEndDate < today ? today : newEndDate,
+        startDate: safeNewStart,
+        endDate: safeNewEnd,
         initialOnHand: carryOverBalances
           ? Math.max(0, currentOnHand)
           : Math.max(0, Number(newCash) || 0),
@@ -228,7 +234,10 @@ export function ConfigsView({
     }
   };
 
-  const minEditableEndDate = cycle.endDate < today ? cycle.endDate : today;
+  const maxEditableStartDate = endDate < today ? endDate : today;
+  const baseMinEndDate = cycle.endDate < today ? cycle.endDate : today;
+  const minEditableEndDate =
+    startDate > baseMinEndDate ? startDate : baseMinEndDate;
   const previewBufferReserve = roundCurrency(
     Math.max(0, Number(totalBudget) || 0) * (bufferPercent / 100)
   );
@@ -249,6 +258,7 @@ export function ConfigsView({
             onClick={() => {
               setNewCash(String(Math.max(0, currentOnHand)));
               setNewBank(String(Math.max(0, currentBank)));
+              setNewStartDate(today);
               setNewEndDate(getLocalDateString(14));
               setNewCycleOpen(true);
             }}
@@ -276,16 +286,37 @@ export function ConfigsView({
           </span>
         </label>
 
-        <label className="block">
-          <span className="text-xs text-slate-400">Deadline Date</span>
-          <input
-            type="date"
-            value={endDate}
-            min={minEditableEndDate}
-            onChange={(e) => setEndDate(e.target.value)}
-            className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2.5 text-base"
-          />
-        </label>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label className="block">
+            <span className="text-xs text-slate-400">Start Date</span>
+            <input
+              type="date"
+              value={startDate}
+              max={maxEditableStartDate}
+              onChange={(e) => {
+                const next = e.target.value;
+                if (!next) return;
+                setStartDate(next);
+                if (next > endDate) {
+                  setEndDate(next);
+                }
+              }}
+              className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2.5 text-base"
+            />
+          </label>
+          <label className="block">
+            <span className="text-xs text-slate-400">Deadline Date</span>
+            <input
+              type="date"
+              value={endDate}
+              min={minEditableEndDate}
+              onChange={(e) => {
+                if (e.target.value) setEndDate(e.target.value);
+              }}
+              className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2.5 text-base"
+            />
+          </label>
+        </div>
 
         <div>
           <div className="flex justify-between text-xs mb-1">
@@ -522,16 +553,39 @@ export function ConfigsView({
                 className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 p-3 text-base tabular-nums"
               />
             </label>
-            <label className="block">
-              <span className="text-xs text-slate-400">New Deadline Date</span>
-              <input
-                type="date"
-                value={newEndDate}
-                min={today}
-                onChange={(e) => setNewEndDate(e.target.value)}
-                className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 p-3 text-base"
-              />
-            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <label className="block">
+                <span className="text-xs text-slate-400">Start Date</span>
+                <input
+                  type="date"
+                  value={newStartDate}
+                  max={today}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    if (!next) return;
+                    setNewStartDate(next);
+                    if (next > newEndDate) {
+                      setNewEndDate(next);
+                    }
+                  }}
+                  className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 p-3 text-base"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-400">
+                  New Deadline Date
+                </span>
+                <input
+                  type="date"
+                  value={newEndDate}
+                  min={today}
+                  onChange={(e) => {
+                    if (e.target.value) setNewEndDate(e.target.value);
+                  }}
+                  className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 p-3 text-base"
+                />
+              </label>
+            </div>
 
             <label className="flex items-center gap-2.5 text-xs text-slate-300 pt-1">
               <input

@@ -11,15 +11,18 @@ export function OnboardingView({ today, onNotify }: OnboardingViewProps) {
   const [initBudget, setInitBudget] = useState('3000');
   const [initCash, setInitCash] = useState('500');
   const [initBank, setInitBank] = useState('10000');
+  const [startDate, setStartDate] = useState(today);
   const [endDate, setEndDate] = useState(() => getLocalDateString(14));
 
   const handleStartCycle = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const startDay = getLocalDateString();
+      const freshToday = getLocalDateString();
+      const safeStart = startDate > freshToday ? freshToday : startDate;
       await startNewCycle(null, {
         totalBudget: Math.max(0, roundCurrency(Number(initBudget) || 0)),
-        endDate: endDate < startDay ? startDay : endDate,
+        startDate: safeStart,
+        endDate: endDate < safeStart ? safeStart : endDate,
         initialOnHand: Math.max(0, roundCurrency(Number(initCash) || 0)),
         initialBank: Math.max(0, roundCurrency(Number(initBank) || 0)),
         bufferPercent: 0,
@@ -78,16 +81,37 @@ export function OnboardingView({ today, onNotify }: OnboardingViewProps) {
               />
             </label>
           </div>
-          <label className="block">
-            <span className="text-sm text-slate-400">Deadline Date</span>
-            <input
-              type="date"
-              value={endDate}
-              min={today}
-              onChange={(e) => setEndDate(e.target.value)}
-              className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-lg"
-            />
-          </label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-sm text-slate-400">Start Date</span>
+              <input
+                type="date"
+                value={startDate}
+                max={today}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  if (!next) return;
+                  setStartDate(next);
+                  if (next > endDate) {
+                    setEndDate(next);
+                  }
+                }}
+                className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-base"
+              />
+            </label>
+            <label className="block">
+              <span className="text-sm text-slate-400">Deadline Date</span>
+              <input
+                type="date"
+                value={endDate}
+                min={today}
+                onChange={(e) => {
+                  if (e.target.value) setEndDate(e.target.value);
+                }}
+                className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-base"
+              />
+            </label>
+          </div>
           <button
             type="submit"
             className="w-full py-3.5 rounded-xl bg-emerald-500 text-slate-950 font-semibold text-lg"

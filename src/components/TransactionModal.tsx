@@ -63,7 +63,9 @@ export function TransactionModal({
     Boolean(editingTx?.affectsBudget)
   );
   const [preCycleSpendAffectsBudget, setPreCycleSpendAffectsBudget] = useState(
-    editingTx?.type === 'spend' && editingTx.effectiveDate < cycle.startDate
+    editingTx?.type === 'spend' &&
+      (editingTx.effectiveDate < cycle.startDate ||
+        editingTx.affectsBudget === false)
       ? editingTx.affectsBudget !== false
       : false
   );
@@ -105,6 +107,9 @@ export function TransactionModal({
     effectiveDate !== twoDaysAgo;
 
   const isBeforeCycle = effectiveDate < cycle.startDate;
+  const showSpendBudgetToggle =
+    txType === 'spend' &&
+    (isBeforeCycle || editingTx?.affectsBudget === false);
 
   const pickerMaxDate =
     editingTx && editingTx.effectiveDate > today
@@ -167,7 +172,7 @@ export function TransactionModal({
           : undefined,
       affectsBudget:
         txType === 'spend'
-          ? isBeforeCycle
+          ? showSpendBudgetToggle
             ? preCycleSpendAffectsBudget
             : true
           : txType === 'income'
@@ -443,7 +448,7 @@ export function TransactionModal({
               </button>
             </div>
 
-            {txType === 'spend' && isBeforeCycle && (
+            {showSpendBudgetToggle && (
               <label className="flex items-start gap-2.5 text-xs text-amber-200/90 bg-amber-500/10 border border-amber-500/25 rounded-xl px-3 py-2.5">
                 <input
                   type="checkbox"
@@ -454,9 +459,11 @@ export function TransactionModal({
                   className="accent-emerald-500 w-4 h-4 mt-0.5 shrink-0"
                 />
                 <span>
-                  Before cycle start ({cycle.startDate}) — also deduct from this
-                  cycle&apos;s spending budget (leave unchecked to only update
-                  your {account === 'on_hand' ? 'cash' : 'bank'} balance)
+                  {isBeforeCycle
+                    ? `Before cycle start (${cycle.startDate}) — also deduct from this cycle's spending budget`
+                    : "Deduct this expense from this cycle's spending budget"}{' '}
+                  (leave unchecked to only update your{' '}
+                  {account === 'on_hand' ? 'cash' : 'bank'} balance)
                 </span>
               </label>
             )}

@@ -306,7 +306,9 @@ export async function syncActualBalances(
 
 export async function updateCycleConfig(
   cycleId: string,
-  updates: Pick<BudgetCycle, 'totalBudget' | 'endDate' | 'bufferPercent'>
+  updates: Pick<BudgetCycle, 'totalBudget' | 'endDate' | 'bufferPercent'> & {
+    startDate?: string;
+  }
 ) {
   await db.transaction(
     'rw',
@@ -314,8 +316,25 @@ export async function updateCycleConfig(
     db.transactions,
     db.dailySnapshots,
     async () => {
+      const existing = await db.cycles.get(cycleId);
+      if (!existing) return;
+
+      const today = getLocalDateString();
+      const rawStart =
+        updates.startDate && isValidIsoDate(updates.startDate)
+          ? updates.startDate
+          : existing.startDate;
+      const safeStart = rawStart > today ? today : rawStart;
+      const rawEnd = isValidIsoDate(updates.endDate)
+        ? updates.endDate
+        : existing.endDate;
+      const safeEnd = rawEnd < safeStart ? safeStart : rawEnd;
+
       await db.cycles.update(cycleId, {
         ...updates,
+        startDate: safeStart,
+        endDate: safeEnd,
+        bufferPercent: Math.min(100, Math.max(0, updates.bufferPercent)),
         totalBudget: Math.max(0, roundCurrency(updates.totalBudget)),
       });
       const updated = await db.cycles.get(cycleId);
@@ -330,6 +349,7 @@ export async function startNewCycle(
   currentCycle: BudgetCycle | null,
   params: {
     totalBudget: number;
+    startDate?: string;
     endDate: string;
     initialOnHand: number;
     initialBank: number;
@@ -350,11 +370,18 @@ export async function startNewCycle(
         .equals('active')
         .modify({ status: 'closed' });
 
-      const startDay = getLocalDateString();
+      const today = getLocalDateString();
+      const rawStart =
+        params.startDate && isValidIsoDate(params.startDate)
+          ? params.startDate
+          : today;
+      const startDay = rawStart > today ? today : rawStart;
+      const endDay = params.endDate < startDay ? startDay : params.endDate;
+
       const newCycle: BudgetCycle = {
         id: crypto.randomUUID(),
         startDate: startDay,
-        endDate: params.endDate < startDay ? startDay : params.endDate,
+        endDate: endDay,
         totalBudget: Math.max(0, roundCurrency(params.totalBudget)),
         initialOnHand: Math.max(0, roundCurrency(params.initialOnHand)),
         initialBank: Math.max(0, roundCurrency(params.initialBank)),

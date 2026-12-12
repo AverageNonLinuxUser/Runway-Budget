@@ -313,7 +313,7 @@ export default function App() {
           />
         ) : activeTab === 'configs' ? (
           <ConfigsView
-            key={`${activeCycle.id}-${activeCycle.totalBudget}-${activeCycle.endDate}-${activeCycle.bufferPercent}`}
+            key={`${activeCycle.id}-${activeCycle.startDate}-${activeCycle.totalBudget}-${activeCycle.endDate}-${activeCycle.bufferPercent}`}
             cycle={activeCycle}
             currentOnHand={balances.onHand}
             currentBank={balances.bank}
