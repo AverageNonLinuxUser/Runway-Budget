@@ -173,64 +173,66 @@ export default function App() {
     };
 
     return (
-      <div className="min-h-[100dvh] bg-slate-950 text-slate-100 p-6 flex flex-col justify-center max-w-md mx-auto">
-        <h1 className="text-2xl font-bold mb-2">Start Budget Cycle</h1>
-        <p className="text-xs text-slate-400 mb-6">
-          Set your spending cap separately from your actual bank and cash
-          balances.
-        </p>
-        <form onSubmit={startCycle} className="space-y-4">
-          <label className="block">
-            <span className="text-sm font-medium text-emerald-400">
-              Cycle Spending Budget (฿)
-            </span>
-            <input
-              type="number"
-              inputMode="decimal"
-              value={initBudget}
-              onChange={(e) => setInitBudget(e.target.value)}
-              className="mt-1 w-full rounded-xl bg-slate-900 border border-emerald-500/40 p-3 text-lg"
-            />
-          </label>
-          <div className="grid grid-cols-2 gap-3">
+      <div className="min-h-[100dvh] w-full bg-slate-950 text-slate-100 p-6 flex flex-col justify-center items-center">
+        <div className="w-full max-w-md">
+          <h1 className="text-2xl font-bold mb-2">Start Budget Cycle</h1>
+          <p className="text-xs text-slate-400 mb-6">
+            Set your spending cap separately from your actual bank and cash
+            balances.
+          </p>
+          <form onSubmit={startCycle} className="space-y-4">
             <label className="block">
-              <span className="text-xs text-slate-400">On-Hand Cash (฿)</span>
+              <span className="text-sm font-medium text-emerald-400">
+                Cycle Spending Budget (฿)
+              </span>
               <input
                 type="number"
                 inputMode="decimal"
-                value={initCash}
-                onChange={(e) => setInitCash(e.target.value)}
-                className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-base"
+                value={initBudget}
+                onChange={(e) => setInitBudget(e.target.value)}
+                className="mt-1 w-full rounded-xl bg-slate-900 border border-emerald-500/40 p-3 text-lg"
               />
             </label>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block">
+                <span className="text-xs text-slate-400">On-Hand Cash (฿)</span>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  value={initCash}
+                  onChange={(e) => setInitCash(e.target.value)}
+                  className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-base"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-400">Bank Account (฿)</span>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  value={initBank}
+                  onChange={(e) => setInitBank(e.target.value)}
+                  className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-base"
+                />
+              </label>
+            </div>
             <label className="block">
-              <span className="text-xs text-slate-400">Bank Account (฿)</span>
+              <span className="text-sm text-slate-400">Deadline Date</span>
               <input
-                type="number"
-                inputMode="decimal"
-                value={initBank}
-                onChange={(e) => setInitBank(e.target.value)}
-                className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-base"
+                type="date"
+                value={endDate}
+                min={today}
+                onChange={(e) => setEndDate(e.target.value)}
+                className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-lg"
               />
             </label>
-          </div>
-          <label className="block">
-            <span className="text-sm text-slate-400">Deadline Date</span>
-            <input
-              type="date"
-              value={endDate}
-              min={today}
-              onChange={(e) => setEndDate(e.target.value)}
-              className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-lg"
-            />
-          </label>
-          <button
-            type="submit"
-            className="w-full py-3.5 rounded-xl bg-emerald-500 text-slate-950 font-semibold text-lg"
-          >
-            Start Runway
-          </button>
-        </form>
+            <button
+              type="submit"
+              className="w-full py-3.5 rounded-xl bg-emerald-500 text-slate-950 font-semibold text-lg"
+            >
+              Start Runway
+            </button>
+          </form>
+        </div>
       </div>
     );
   }
@@ -338,10 +340,10 @@ export default function App() {
     effectiveDate !== twoDaysAgo;
 
   return (
-    <div className="min-h-[100dvh] bg-slate-950 text-slate-100 flex flex-col max-w-md mx-auto">
-      <main className="flex-1 p-5 pb-28 space-y-5">
+    <div className="min-h-[100dvh] w-full bg-slate-950 text-slate-100 flex flex-col">
+      <main className="flex-1 w-full max-w-6xl mx-auto p-5 md:p-8 pb-28 space-y-6">
         {/* Top 3-Tab Switcher */}
-        <nav className="grid grid-cols-3 gap-1 bg-slate-900 border border-slate-800 p-1 rounded-2xl">
+        <nav className="w-full max-w-md mx-auto grid grid-cols-3 gap-1 bg-slate-900 border border-slate-800 p-1 rounded-2xl">
           <button
             type="button"
             onClick={() => setActiveTab('cockpit')}
@@ -392,57 +394,60 @@ export default function App() {
             onNotify={(msg) => showToast(msg)}
           />
         ) : (
-          <>
-            {/* Hero Card */}
-            <section className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center">
-              <p className="text-xs uppercase tracking-wider text-slate-400">
-                Left Today
-              </p>
-              <p className={`text-5xl font-bold tabular-nums mt-1 ${paceColor}`}>
-                ฿{leftToday.toLocaleString()}
-              </p>
-              <p className="text-sm text-slate-400 mt-2">
-                Morning limit: ฿{lockedAllowance.toLocaleString()} •{' '}
-                {remainingDays} days left
-              </p>
-              <p className="text-xs text-slate-500 mt-1">
-                Budget left: ฿
-                {Math.max(0, balances.remainingBudget).toLocaleString()} of ฿
-                {cycleBudgetCap.toLocaleString()}
-              </p>
-            </section>
-
-            {/* Dual Account Cards (Independent Real Balances) */}
-            <section className="grid grid-cols-2 gap-3">
-              <button
-                onClick={() => {
-                  setSyncCash(String(balances.onHand));
-                  setSyncBank(String(balances.bank));
-                  setSyncOpen(true);
-                }}
-                className="rounded-2xl bg-slate-900 border border-slate-800 p-4 text-left active:scale-[0.98]"
-              >
-                <p className="text-xs text-slate-400">ON-HAND CASH</p>
-                <p className="text-xl font-semibold tabular-nums mt-1">
-                  ฿{balances.onHand.toLocaleString()}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-start">
+            {/* Left Column: Hero Card + Account Cards */}
+            <div className="space-y-5">
+              <section className="rounded-2xl bg-slate-900 border border-slate-800 p-6 md:p-8 text-center">
+                <p className="text-xs uppercase tracking-wider text-slate-400">
+                  Left Today
                 </p>
-              </button>
-              <button
-                onClick={() => {
-                  setSyncCash(String(balances.onHand));
-                  setSyncBank(String(balances.bank));
-                  setSyncOpen(true);
-                }}
-                className="rounded-2xl bg-slate-900 border border-slate-800 p-4 text-left active:scale-[0.98]"
-              >
-                <p className="text-xs text-slate-400">BANK ACCOUNT</p>
-                <p className="text-xl font-semibold tabular-nums mt-1">
-                  ฿{balances.bank.toLocaleString()}
+                <p
+                  className={`text-5xl md:text-6xl font-bold tabular-nums mt-1 ${paceColor}`}
+                >
+                  ฿{leftToday.toLocaleString()}
                 </p>
-              </button>
-            </section>
+                <p className="text-sm text-slate-400 mt-2">
+                  Morning limit: ฿{lockedAllowance.toLocaleString()} •{' '}
+                  {remainingDays} days left
+                </p>
+                <p className="text-xs text-slate-500 mt-1">
+                  Budget left: ฿
+                  {Math.max(0, balances.remainingBudget).toLocaleString()} of ฿
+                  {cycleBudgetCap.toLocaleString()}
+                </p>
+              </section>
 
-            {/* Recent Activity */}
+              <section className="grid grid-cols-2 gap-3">
+                <button
+                  onClick={() => {
+                    setSyncCash(String(balances.onHand));
+                    setSyncBank(String(balances.bank));
+                    setSyncOpen(true);
+                  }}
+                  className="rounded-2xl bg-slate-900 border border-slate-800 p-4 md:p-5 text-left active:scale-[0.98] hover:border-slate-700 transition"
+                >
+                  <p className="text-xs text-slate-400">ON-HAND CASH</p>
+                  <p className="text-xl md:text-2xl font-semibold tabular-nums mt-1">
+                    ฿{balances.onHand.toLocaleString()}
+                  </p>
+                </button>
+                <button
+                  onClick={() => {
+                    setSyncCash(String(balances.onHand));
+                    setSyncBank(String(balances.bank));
+                    setSyncOpen(true);
+                  }}
+                  className="rounded-2xl bg-slate-900 border border-slate-800 p-4 md:p-5 text-left active:scale-[0.98] hover:border-slate-700 transition"
+                >
+                  <p className="text-xs text-slate-400">BANK ACCOUNT</p>
+                  <p className="text-xl md:text-2xl font-semibold tabular-nums mt-1">
+                    ฿{balances.bank.toLocaleString()}
+                  </p>
+                </button>
+              </section>
+            </div>
+
+            {/* Right Column: Recent Activity */}
             <section>
               <div className="flex items-center justify-between mb-2">
                 <h2 className="text-xs uppercase tracking-wider text-slate-500">
@@ -450,43 +455,50 @@ export default function App() {
                 </h2>
                 <span className="text-[11px] text-slate-500">Tap to edit</span>
               </div>
-              <div className="space-y-2">
-                {txs.slice(0, 15).map((tx) => (
-                  <button
-                    key={tx.id}
-                    type="button"
-                    onClick={() => openEditLog(tx)}
-                    className="w-full text-left flex items-center justify-between rounded-xl bg-slate-900/70 hover:bg-slate-900 border border-transparent hover:border-slate-800 px-4 py-3 text-sm transition active:scale-[0.99]"
-                  >
-                    <div className="min-w-0 pr-3">
-                      <p className="font-medium capitalize truncate">
-                        {tx.note || tx.tag || tx.type.replace('_', ' ')}
-                      </p>
-                      <p className="text-xs text-slate-400 truncate">
-                        {formatDateBadge(tx.effectiveDate)} •{' '}
-                        {tx.account === 'on_hand' ? 'Cash' : 'Bank'}
-                        {tx.note && tx.tag ? ` • ${tx.tag}` : ''}
-                      </p>
-                    </div>
-                    <span
-                      className={`font-semibold tabular-nums shrink-0 ${
-                        tx.type === 'spend'
-                          ? 'text-rose-300'
-                          : 'text-emerald-300'
-                      }`}
+              {txs.length === 0 ? (
+                <div className="rounded-2xl bg-slate-900/50 border border-slate-800/80 p-8 text-center text-xs text-slate-500">
+                  No transactions logged yet. Tap + Log below to record your
+                  first entry.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {txs.slice(0, 20).map((tx) => (
+                    <button
+                      key={tx.id}
+                      type="button"
+                      onClick={() => openEditLog(tx)}
+                      className="w-full text-left flex items-center justify-between rounded-xl bg-slate-900/70 hover:bg-slate-900 border border-transparent hover:border-slate-800 px-4 py-3 text-sm transition active:scale-[0.99]"
                     >
-                      {tx.type === 'spend'
-                        ? '-'
-                        : tx.type === 'transfer'
-                          ? '⇄ '
-                          : '+'}
-                      ฿{Math.abs(tx.amount).toLocaleString()}
-                    </span>
-                  </button>
-                ))}
-              </div>
+                      <div className="min-w-0 pr-3">
+                        <p className="font-medium capitalize truncate">
+                          {tx.note || tx.tag || tx.type.replace('_', ' ')}
+                        </p>
+                        <p className="text-xs text-slate-400 truncate">
+                          {formatDateBadge(tx.effectiveDate)} •{' '}
+                          {tx.account === 'on_hand' ? 'Cash' : 'Bank'}
+                          {tx.note && tx.tag ? ` • ${tx.tag}` : ''}
+                        </p>
+                      </div>
+                      <span
+                        className={`font-semibold tabular-nums shrink-0 ${
+                          tx.type === 'spend'
+                            ? 'text-rose-300'
+                            : 'text-emerald-300'
+                        }`}
+                      >
+                        {tx.type === 'spend'
+                          ? '-'
+                          : tx.type === 'transfer'
+                            ? '⇄ '
+                            : '+'}
+                        ฿{Math.abs(tx.amount).toLocaleString()}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </section>
-          </>
+          </div>
         )}
       </main>
 
@@ -508,33 +520,35 @@ export default function App() {
         </div>
       )}
 
-      {/* Thumb-Zone Bottom Bar */}
-      <footer className="fixed bottom-0 inset-x-0 bg-slate-950/90 backdrop-blur border-t border-slate-800 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] max-w-md mx-auto flex gap-3">
-        <button
-          onClick={() => {
-            setSyncCash(String(balances.onHand));
-            setSyncBank(String(balances.bank));
-            setSyncOpen(true);
-          }}
-          className="h-14 w-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-300"
-          aria-label="Sync Accounts"
-        >
-          <RefreshCw className="w-5 h-5" />
-        </button>
-        <button
-          onClick={() => openNewLog()}
-          className="flex-1 h-14 rounded-2xl bg-emerald-500 text-slate-950 font-bold text-lg flex items-center justify-center gap-2 active:scale-[0.98]"
-        >
-          <Plus className="w-6 h-6" /> Log
-        </button>
+      {/* Full-Width Thumb-Zone Bottom Bar */}
+      <footer className="fixed bottom-0 inset-x-0 bg-slate-950/90 backdrop-blur border-t border-slate-800 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <div className="w-full max-w-md mx-auto flex gap-3">
+          <button
+            onClick={() => {
+              setSyncCash(String(balances.onHand));
+              setSyncBank(String(balances.bank));
+              setSyncOpen(true);
+            }}
+            className="h-14 w-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-300 hover:border-slate-700 transition"
+            aria-label="Sync Accounts"
+          >
+            <RefreshCw className="w-5 h-5" />
+          </button>
+          <button
+            onClick={() => openNewLog()}
+            className="flex-1 h-14 rounded-2xl bg-emerald-500 text-slate-950 font-bold text-lg flex items-center justify-center gap-2 active:scale-[0.98] hover:bg-emerald-400 transition"
+          >
+            <Plus className="w-6 h-6" /> Log
+          </button>
+        </div>
       </footer>
 
-      {/* Quick-Log & Edit Bottom Sheet */}
+      {/* Quick-Log & Edit Bottom Sheet / Modal */}
       {logOpen && (
-        <div className="fixed inset-0 bg-black/60 flex items-end justify-center z-50">
+        <div className="fixed inset-0 bg-black/60 flex items-end md:items-center justify-center z-50">
           <form
             onSubmit={handleSaveLog}
-            className="w-full max-w-md bg-slate-900 rounded-t-3xl p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-4"
+            className="w-full max-w-md bg-slate-900 rounded-t-3xl md:rounded-3xl p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-4 border border-slate-800"
           >
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">

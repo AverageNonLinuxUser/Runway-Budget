@@ -21,6 +21,19 @@ export default defineConfig({
           { name: 'Log On-Hand', url: '/?action=log&account=on_hand' },
           { name: 'Log Bank', url: '/?action=log&account=bank' },
         ],
+        icons: [
+          {
+            src: 'pwa-192x192.png',
+            sizes: '192x192',
+            type: 'image/png',
+          },
+          {
+            src: 'pwa-512x512.png',
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'any maskable',
+          },
+        ],
       },
     }),
   ],
