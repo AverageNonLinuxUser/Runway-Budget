@@ -62,6 +62,11 @@ export function TransactionModal({
   const [incomeAffectsBudget, setIncomeAffectsBudget] = useState(
     Boolean(editingTx?.affectsBudget)
   );
+  const [preCycleSpendAffectsBudget, setPreCycleSpendAffectsBudget] = useState(
+    editingTx?.type === 'spend' && editingTx.effectiveDate < cycle.startDate
+      ? editingTx.affectsBudget !== false
+      : false
+  );
   const dateInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -99,10 +104,8 @@ export function TransactionModal({
     effectiveDate !== yesterday &&
     effectiveDate !== twoDaysAgo;
 
-  const pickerMinDate =
-    editingTx && editingTx.effectiveDate < cycle.startDate
-      ? editingTx.effectiveDate
-      : cycle.startDate;
+  const isBeforeCycle = effectiveDate < cycle.startDate;
+
   const pickerMaxDate =
     editingTx && editingTx.effectiveDate > today
       ? editingTx.effectiveDate
@@ -152,12 +155,6 @@ export function TransactionModal({
       return;
     }
 
-    const clampedDate =
-      effectiveDate < cycle.startDate &&
-      (!editingTx || editingTx.effectiveDate >= cycle.startDate)
-        ? cycle.startDate
-        : effectiveDate;
-
     const payload = {
       type: txType,
       amount: num,
@@ -170,13 +167,15 @@ export function TransactionModal({
           : undefined,
       affectsBudget:
         txType === 'spend'
-          ? true
+          ? isBeforeCycle
+            ? preCycleSpendAffectsBudget
+            : true
           : txType === 'income'
             ? incomeAffectsBudget
             : false,
       tag: tag || undefined,
       note: note.trim() || undefined,
-      effectiveDate: clampedDate,
+      effectiveDate,
     };
 
     try {
@@ -402,33 +401,20 @@ export function TransactionModal({
                 { label: 'Today', value: today },
                 { label: 'Yesterday', value: yesterday },
                 { label: '2 days ago', value: twoDaysAgo },
-              ].map((d) => {
-                const isBeforeCycle = d.value < cycle.startDate;
-                return (
-                  <button
-                    type="button"
-                    key={d.value}
-                    disabled={isBeforeCycle}
-                    title={
-                      isBeforeCycle
-                        ? `Cycle started on ${cycle.startDate}`
-                        : undefined
-                    }
-                    onClick={() => {
-                      if (!isBeforeCycle) setEffectiveDate(d.value);
-                    }}
-                    className={`px-3 py-1.5 rounded-full text-xs font-medium shrink-0 transition ${
-                      isBeforeCycle
-                        ? 'bg-slate-900 text-slate-600 cursor-not-allowed opacity-50'
-                        : effectiveDate === d.value
-                          ? 'bg-slate-200 text-slate-950'
-                          : 'bg-slate-800 text-slate-300'
-                    }`}
-                  >
-                    {d.label}
-                  </button>
-                );
-              })}
+              ].map((d) => (
+                <button
+                  type="button"
+                  key={d.value}
+                  onClick={() => setEffectiveDate(d.value)}
+                  className={`px-3 py-1.5 rounded-full text-xs font-medium shrink-0 transition ${
+                    effectiveDate === d.value
+                      ? 'bg-slate-200 text-slate-950'
+                      : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  {d.label}
+                </button>
+              ))}
 
               <button
                 type="button"
@@ -447,7 +433,6 @@ export function TransactionModal({
                   ref={dateInputRef}
                   type="date"
                   value={effectiveDate}
-                  min={pickerMinDate}
                   max={pickerMaxDate}
                   onChange={(e) => {
                     if (e.target.value) setEffectiveDate(e.target.value);
@@ -457,6 +442,24 @@ export function TransactionModal({
                 />
               </button>
             </div>
+
+            {txType === 'spend' && isBeforeCycle && (
+              <label className="flex items-start gap-2.5 text-xs text-amber-200/90 bg-amber-500/10 border border-amber-500/25 rounded-xl px-3 py-2.5">
+                <input
+                  type="checkbox"
+                  checked={preCycleSpendAffectsBudget}
+                  onChange={(e) =>
+                    setPreCycleSpendAffectsBudget(e.target.checked)
+                  }
+                  className="accent-emerald-500 w-4 h-4 mt-0.5 shrink-0"
+                />
+                <span>
+                  Before cycle start ({cycle.startDate}) — also deduct from this
+                  cycle&apos;s spending budget (leave unchecked to only update
+                  your {account === 'on_hand' ? 'cash' : 'bank'} balance)
+                </span>
+              </label>
+            )}
 
             <div className="flex gap-2 overflow-x-auto pb-1">
               {settings.tags.map((t) => (

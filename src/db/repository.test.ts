@@ -311,4 +311,34 @@ describe('repository integration', () => {
     expect(await db.transactions.count()).toBe(1);
     expect((await db.settings.get('default'))?.tags).toEqual(['Food', 'BTS']);
   });
+
+  it('supports pre-cycle backdated spends without deducting from the new cycle budget and preserves affectsBudget=false across backup restore', async () => {
+    const cycle = await seedActiveCycle(); // startDate: 2026-12-05, budget: 3000, onHand: 500, bank: 5000
+
+    const txId = await addTransaction(cycle, {
+      type: 'spend',
+      amount: 200,
+      account: 'on_hand',
+      affectsBudget: false, // forgotten yesterday expense
+      tag: 'Food',
+      note: 'Yesterday dinner',
+      effectiveDate: '2026-12-04',
+    });
+
+    const txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
+    const balances = computeBalances(cycle, txs);
+    expect(balances.onHand).toBe(300);
+    expect(balances.remainingBudget).toBe(3000);
+    expect((await db.dailySnapshots.get('2026-12-05'))?.lockedAllowance).toBe(300);
+
+    // Backup export + import preserves affectsBudget: false on spend
+    const backup = await exportBackupJSON();
+    await factoryResetAllData();
+    await importBackupJSON(backup);
+
+    const restored = await db.transactions.get(txId);
+    expect(restored?.effectiveDate).toBe('2026-12-04');
+    expect(restored?.affectsBudget).toBe(false);
+    expect((await db.dailySnapshots.get('2026-12-05'))?.lockedAllowance).toBe(300);
+  });
 });

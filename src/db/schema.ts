@@ -21,7 +21,7 @@ export interface Transaction {
   amount: number;
   account: Account;
   toAccount?: Account;
-  affectsBudget?: boolean; // True for 'spend'; optional for 'income' & 'sync_adjustment'
+  affectsBudget?: boolean; // Defaults to true for 'spend' (false optional for pre-cycle spends); optional for 'income' & 'sync_adjustment'
   tag?: string;
   note?: string;
   effectiveDate: string;   // YYYY-MM-DD

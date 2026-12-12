@@ -37,7 +37,12 @@ export function CockpitView({
 
   const spentToday = roundCurrency(
     transactions
-      .filter((t) => t.type === 'spend' && t.effectiveDate === today)
+      .filter(
+        (t) =>
+          t.type === 'spend' &&
+          t.effectiveDate === today &&
+          t.affectsBudget !== false
+      )
       .reduce((sum, t) => sum + t.amount, 0)
   );
   const leftToday = roundCurrency(lockedAllowance - spentToday);
@@ -204,6 +209,9 @@ export function CockpitView({
                         {formatDateBadge(tx.effectiveDate)} •{' '}
                         {tx.account === 'on_hand' ? 'Cash' : 'Bank'}
                         {tx.note && tx.tag ? ` • ${tx.tag}` : ''}
+                        {tx.type === 'spend' && tx.affectsBudget === false
+                          ? ' • Balance only'
+                          : ''}
                       </p>
                     </div>
                     <span

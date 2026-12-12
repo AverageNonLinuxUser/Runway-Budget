@@ -69,7 +69,9 @@ export function computeBalances(cycle: BudgetCycle, txs: Transaction[]) {
     if (tx.type === 'spend') {
       if (tx.account === 'on_hand') onHandSatang -= amtSatang;
       else bankSatang -= amtSatang;
-      remainingBudgetSatang -= amtSatang;
+      if (tx.affectsBudget !== false) {
+        remainingBudgetSatang -= amtSatang;
+      }
     } else if (tx.type === 'income' || tx.type === 'sync_adjustment') {
       if (tx.account === 'on_hand') onHandSatang += amtSatang;
       else bankSatang += amtSatang;

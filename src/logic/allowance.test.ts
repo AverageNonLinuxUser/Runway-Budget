@@ -208,6 +208,44 @@ describe('allowance logic', () => {
       expect(nonBudgetSync.onHand).toBe(800);
       expect(nonBudgetSync.remainingBudget).toBe(3000);
     });
+
+    it('allows pre-cycle spend with affectsBudget=false to deduct account balance without shrinking cycle budget', () => {
+      const cycle = makeCycle({
+        startDate: '2026-12-05',
+        endDate: '2026-12-14',
+        totalBudget: 3000,
+        initialOnHand: 1000,
+        initialBank: 5000,
+      });
+
+      const balanceOnlySpend = computeBalances(cycle, [
+        makeTx({
+          type: 'spend',
+          account: 'on_hand',
+          amount: 250,
+          affectsBudget: false,
+          effectiveDate: '2026-12-04',
+        }),
+      ]);
+      expect(balanceOnlySpend.onHand).toBe(750);
+      expect(balanceOnlySpend.remainingBudget).toBe(3000);
+      expect(balanceOnlySpend.spendableTotal).toBe(3000);
+
+      const lock = calculateMorningLock(
+        cycle,
+        [
+          makeTx({
+            type: 'spend',
+            account: 'on_hand',
+            amount: 250,
+            affectsBudget: false,
+            effectiveDate: '2026-12-04',
+          }),
+        ],
+        '2026-12-05'
+      );
+      expect(lock.lockedAllowance).toBe(300);
+    });
   });
 
   describe('calculateMorningLock', () => {

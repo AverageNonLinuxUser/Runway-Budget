@@ -50,7 +50,9 @@ export function StatsView({
       daysBetweenInclusive(cycle.startDate, today)
     );
 
-    const spendTxs = transactions.filter((t) => t.type === 'spend');
+    const spendTxs = transactions.filter(
+      (t) => t.type === 'spend' && t.affectsBudget !== false
+    );
     const budgetSyncDeductions = roundCurrency(
       transactions
         .filter(
