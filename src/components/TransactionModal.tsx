@@ -1,0 +1,498 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowRightLeft,
+  Calendar,
+  Trash2,
+} from 'lucide-react';
+import {
+  type Account,
+  type AppSettings,
+  type BudgetCycle,
+  type Transaction,
+  type TxType,
+} from '../db/schema';
+import {
+  addTransaction,
+  deleteTransaction,
+  restoreTransaction,
+  updateTransaction,
+} from '../db/repository';
+import {
+  computeBalances,
+  offsetIsoDate,
+  roundCurrency,
+} from '../logic/allowance';
+
+interface TransactionModalProps {
+  cycle: BudgetCycle;
+  transactions: Transaction[];
+  settings: AppSettings;
+  today: string;
+  editingTx: Transaction | null;
+  presetAccount?: Account;
+  onClose: () => void;
+  onNotify: (label: string, undo?: () => Promise<void>) => void;
+}
+
+export function TransactionModal({
+  cycle,
+  transactions,
+  settings,
+  today,
+  editingTx,
+  presetAccount,
+  onClose,
+  onNotify,
+}: TransactionModalProps) {
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [txType, setTxType] = useState<TxType>(editingTx?.type ?? 'spend');
+  const [account, setAccount] = useState<Account>(
+    editingTx?.account ?? presetAccount ?? settings.defaultAccount ?? 'on_hand'
+  );
+  const [amount, setAmount] = useState(
+    editingTx ? String(Math.abs(editingTx.amount)) : ''
+  );
+  const [note, setNote] = useState(editingTx?.note ?? '');
+  const [effectiveDate, setEffectiveDate] = useState(
+    editingTx?.effectiveDate ?? today
+  );
+  const [tag, setTag] = useState(editingTx?.tag ?? '');
+  const [incomeAffectsBudget, setIncomeAffectsBudget] = useState(
+    Boolean(editingTx?.affectsBudget)
+  );
+  const dateInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
+
+  const yesterday = offsetIsoDate(today, -1);
+  const twoDaysAgo = offsetIsoDate(today, -2);
+
+  const baseBalancesForForm = computeBalances(
+    cycle,
+    editingTx ? transactions.filter((t) => t.id !== editingTx.id) : transactions
+  );
+  const availableForSelectedAccount =
+    account === 'on_hand'
+      ? baseBalancesForForm.onHand
+      : baseBalancesForForm.bank;
+
+  const formatDateBadge = (iso: string) => {
+    if (iso === today) return 'Today';
+    if (iso === yesterday) return 'Yesterday';
+    if (iso === twoDaysAgo) return '2 days ago';
+    const [, m, d] = iso.split('-');
+    return `${d}/${m}`;
+  };
+
+  const isCustomDate =
+    effectiveDate !== today &&
+    effectiveDate !== yesterday &&
+    effectiveDate !== twoDaysAgo;
+
+  const pickerMinDate =
+    editingTx && editingTx.effectiveDate < cycle.startDate
+      ? editingTx.effectiveDate
+      : cycle.startDate;
+  const pickerMaxDate =
+    editingTx && editingTx.effectiveDate > today
+      ? editingTx.effectiveDate
+      : today;
+
+  const handleSaveLog = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+
+    if (editingTx && editingTx.type === 'sync_adjustment') {
+      try {
+        const previousCopy = { ...editingTx };
+        await updateTransaction(cycle, editingTx.id, {
+          type: 'sync_adjustment',
+          amount: editingTx.amount,
+          account: editingTx.account,
+          affectsBudget: editingTx.amount < 0 ? incomeAffectsBudget : false,
+          tag: editingTx.tag,
+          note: note.trim() || undefined,
+          effectiveDate: editingTx.effectiveDate,
+        });
+        onClose();
+        onNotify('Entry updated', () => restoreTransaction(cycle, previousCopy));
+      } catch (err) {
+        setFormError(
+          err instanceof Error ? err.message : 'Unable to update entry.'
+        );
+      }
+      return;
+    }
+
+    const num = roundCurrency(Number(amount));
+    if (!Number.isFinite(num) || num <= 0) {
+      setFormError('Enter a valid amount greater than ฿0.');
+      return;
+    }
+
+    if (
+      (txType === 'spend' || txType === 'transfer') &&
+      num > availableForSelectedAccount
+    ) {
+      const accLabel =
+        account === 'on_hand' ? 'On-Hand Cash' : 'Bank Account';
+      setFormError(
+        `Insufficient ${accLabel} balance (฿${availableForSelectedAccount.toLocaleString()} available).`
+      );
+      return;
+    }
+
+    const clampedDate =
+      effectiveDate < cycle.startDate &&
+      (!editingTx || editingTx.effectiveDate >= cycle.startDate)
+        ? cycle.startDate
+        : effectiveDate;
+
+    const payload = {
+      type: txType,
+      amount: num,
+      account,
+      toAccount:
+        txType === 'transfer'
+          ? account === 'bank'
+            ? ('on_hand' as Account)
+            : ('bank' as Account)
+          : undefined,
+      affectsBudget:
+        txType === 'spend'
+          ? true
+          : txType === 'income'
+            ? incomeAffectsBudget
+            : false,
+      tag: tag || undefined,
+      note: note.trim() || undefined,
+      effectiveDate: clampedDate,
+    };
+
+    try {
+      if (editingTx) {
+        const previousCopy = { ...editingTx };
+        await updateTransaction(cycle, editingTx.id, payload);
+        onClose();
+        onNotify('Entry updated', () => restoreTransaction(cycle, previousCopy));
+      } else {
+        const id = await addTransaction(cycle, payload);
+        onClose();
+        onNotify('Entry logged', async () => {
+          await deleteTransaction(cycle, id);
+        });
+      }
+    } catch (err) {
+      setFormError(
+        err instanceof Error ? err.message : 'Unable to save entry.'
+      );
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!editingTx) return;
+    if (!confirmDelete) {
+      setConfirmDelete(true);
+      return;
+    }
+    try {
+      const deletedCopy = await deleteTransaction(cycle, editingTx.id);
+      onClose();
+      if (deletedCopy) {
+        onNotify('Entry deleted', () => restoreTransaction(cycle, deletedCopy));
+      }
+    } catch {
+      onNotify('Unable to delete entry');
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 bg-black/60 flex items-end md:items-center justify-center z-50"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <form
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="transaction-modal-title"
+        onSubmit={handleSaveLog}
+        className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-slate-900 rounded-t-3xl md:rounded-3xl p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-4 border border-slate-800"
+      >
+        <div className="flex items-center justify-between">
+          <span
+            id="transaction-modal-title"
+            className="text-xs font-semibold uppercase tracking-wider text-slate-400"
+          >
+            {editingTx ? 'Edit Entry' : 'New Entry'}
+          </span>
+          {editingTx && (
+            <button
+              type="button"
+              onClick={handleDelete}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                confirmDelete
+                  ? 'bg-rose-500 text-white'
+                  : 'bg-rose-500/15 text-rose-300'
+              }`}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              {confirmDelete ? 'Tap again to delete' : 'Delete'}
+            </button>
+          )}
+        </div>
+
+        {editingTx?.type === 'sync_adjustment' ? (
+          <div className="rounded-xl bg-slate-950 border border-slate-800 p-4 space-y-2">
+            <p className="text-xs uppercase tracking-wider text-slate-400">
+              Balance Sync Adjustment (
+              {editingTx.account === 'on_hand' ? 'On-Hand Cash' : 'Bank'})
+            </p>
+            <p
+              className={`text-2xl font-bold tabular-nums ${
+                editingTx.amount < 0 ? 'text-rose-300' : 'text-emerald-300'
+              }`}
+            >
+              {editingTx.amount < 0 ? '-' : '+'}฿
+              {Math.abs(editingTx.amount).toLocaleString()}
+            </p>
+            {editingTx.amount < 0 && (
+              <label className="flex items-center gap-2.5 text-xs text-slate-300 pt-1">
+                <input
+                  type="checkbox"
+                  checked={incomeAffectsBudget}
+                  onChange={(e) => setIncomeAffectsBudget(e.target.checked)}
+                  className="accent-emerald-500 w-4 h-4"
+                />
+                Deduct missing funds from spending budget
+              </label>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="grid grid-cols-3 gap-2 bg-slate-950 p-1 rounded-xl">
+              {(['spend', 'transfer', 'income'] as TxType[]).map((mode) => (
+                <button
+                  type="button"
+                  key={mode}
+                  onClick={() => {
+                    setTxType(mode);
+                    setFormError(null);
+                  }}
+                  className={`py-2.5 rounded-lg text-sm font-semibold capitalize ${
+                    txType === mode
+                      ? 'bg-slate-800 text-white'
+                      : 'text-slate-400'
+                  }`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+
+            <div>
+              <input
+                type="number"
+                inputMode="decimal"
+                min={0}
+                step="any"
+                autoFocus={!editingTx}
+                aria-label="Transaction amount"
+                placeholder="฿ 0"
+                value={amount}
+                onChange={(e) => {
+                  setAmount(e.target.value);
+                  setFormError(null);
+                }}
+                className="w-full text-center text-4xl font-bold tabular-nums bg-transparent border-b border-slate-800 py-2 focus:outline-none focus:border-emerald-500"
+              />
+              {(txType === 'spend' || txType === 'transfer') && (
+                <p className="text-[11px] text-center text-slate-500 mt-1 tabular-nums">
+                  Available in{' '}
+                  {account === 'on_hand' ? 'On-Hand Cash' : 'Bank Account'}: ฿
+                  {availableForSelectedAccount.toLocaleString()}
+                </p>
+              )}
+            </div>
+          </>
+        )}
+
+        {formError && (
+          <div
+            role="alert"
+            className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-200 flex items-center gap-2"
+          >
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{formError}</span>
+          </div>
+        )}
+
+        <input
+          type="text"
+          aria-label="Note"
+          placeholder="Add a note (e.g., Lunch, BTS top-up)..."
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          maxLength={80}
+          className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2.5 text-sm placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+        />
+
+        {editingTx?.type !== 'sync_adjustment' && (
+          <>
+            {txType === 'transfer' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setAccount(account === 'bank' ? 'on_hand' : 'bank');
+                  setFormError(null);
+                }}
+                className="w-full h-12 rounded-xl bg-slate-800 flex items-center justify-center gap-2 font-medium"
+              >
+                <span>{account === 'bank' ? 'Bank' : 'On-Hand Cash'}</span>
+                <ArrowRightLeft className="w-4 h-4 text-emerald-400" />
+                <span>{account === 'bank' ? 'On-Hand Cash' : 'Bank'}</span>
+              </button>
+            ) : (
+              <div className="grid grid-cols-2 gap-2">
+                {(['on_hand', 'bank'] as Account[]).map((acc) => (
+                  <button
+                    type="button"
+                    key={acc}
+                    onClick={() => {
+                      setAccount(acc);
+                      setFormError(null);
+                    }}
+                    className={`h-12 rounded-xl font-medium border ${
+                      account === acc
+                        ? 'bg-emerald-500/20 border-emerald-500 text-emerald-300'
+                        : 'bg-slate-950 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {acc === 'on_hand' ? 'On-Hand Cash' : 'Bank Account'}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {txType === 'income' && (
+              <label className="flex items-center gap-2.5 text-xs text-slate-300 px-1">
+                <input
+                  type="checkbox"
+                  checked={incomeAffectsBudget}
+                  onChange={(e) => setIncomeAffectsBudget(e.target.checked)}
+                  className="accent-emerald-500 w-4 h-4"
+                />
+                Also add this amount to my spending budget
+              </label>
+            )}
+
+            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              {[
+                { label: 'Today', value: today },
+                { label: 'Yesterday', value: yesterday },
+                { label: '2 days ago', value: twoDaysAgo },
+              ].map((d) => {
+                const isBeforeCycle = d.value < cycle.startDate;
+                return (
+                  <button
+                    type="button"
+                    key={d.value}
+                    disabled={isBeforeCycle}
+                    title={
+                      isBeforeCycle
+                        ? `Cycle started on ${cycle.startDate}`
+                        : undefined
+                    }
+                    onClick={() => {
+                      if (!isBeforeCycle) setEffectiveDate(d.value);
+                    }}
+                    className={`px-3 py-1.5 rounded-full text-xs font-medium shrink-0 transition ${
+                      isBeforeCycle
+                        ? 'bg-slate-900 text-slate-600 cursor-not-allowed opacity-50'
+                        : effectiveDate === d.value
+                          ? 'bg-slate-200 text-slate-950'
+                          : 'bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {d.label}
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => dateInputRef.current?.showPicker?.()}
+                className={`px-3 py-1.5 rounded-full text-xs font-medium shrink-0 flex items-center gap-1.5 relative ${
+                  isCustomDate
+                    ? 'bg-slate-200 text-slate-950'
+                    : 'bg-slate-800 text-slate-300'
+                }`}
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                <span>
+                  {isCustomDate ? formatDateBadge(effectiveDate) : 'Pick date'}
+                </span>
+                <input
+                  ref={dateInputRef}
+                  type="date"
+                  value={effectiveDate}
+                  min={pickerMinDate}
+                  max={pickerMaxDate}
+                  onChange={(e) => {
+                    if (e.target.value) setEffectiveDate(e.target.value);
+                  }}
+                  className="absolute inset-0 opacity-0 cursor-pointer"
+                  aria-label="Pick past date"
+                />
+              </button>
+            </div>
+
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {settings.tags.map((t) => (
+                <button
+                  type="button"
+                  key={t}
+                  onClick={() => setTag(tag === t ? '' : t)}
+                  className={`px-3 py-1.5 rounded-full text-xs font-medium shrink-0 ${
+                    tag === t
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  {t}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+
+        <div className="flex gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex-1 h-12 rounded-xl bg-slate-800 font-semibold"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="flex-2 h-12 rounded-xl bg-emerald-500 text-slate-950 font-bold"
+          >
+            {editingTx ? 'Save Changes' : 'Save'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

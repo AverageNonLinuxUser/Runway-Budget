@@ -7,6 +7,9 @@ import {
   RotateCcw,
   Check,
   ShieldCheck,
+  HardDrive,
+  AlertTriangle,
+  Trash2,
 } from 'lucide-react';
 import {
   type Account,
@@ -15,25 +18,22 @@ import {
   DEFAULT_TAGS,
 } from '../db/schema';
 import {
+  clearCycleTransactions,
   exportBackupJSON,
+  factoryResetAllData,
   importBackupJSON,
   saveSettings,
   startNewCycle,
   updateCycleConfig,
 } from '../db/repository';
-import { getLocalDateString } from '../logic/allowance';
-import { AlertTriangle, Trash2 } from 'lucide-react';
-import {
-  clearCycleTransactions,
-  factoryResetAllData,
-} from '../db/repository';
-
+import { getLocalDateString, roundCurrency } from '../logic/allowance';
 
 interface ConfigsViewProps {
   cycle: BudgetCycle;
   currentOnHand: number;
   currentBank: number;
   settings: AppSettings;
+  today?: string;
   onNotify: (message: string) => void;
 }
 
@@ -42,41 +42,25 @@ export function ConfigsView({
   currentOnHand,
   currentBank,
   settings,
+  today = getLocalDateString(),
   onNotify,
 }: ConfigsViewProps) {
-const [confirmAction, setConfirmAction] = useState<
-  'clear_txs' | 'factory_reset' | null
->(null);
+  const [confirmAction, setConfirmAction] = useState<
+    'clear_txs' | 'factory_reset' | null
+  >(null);
 
-useEffect(() => {
-  if (!confirmAction) return;
-  const timer = setTimeout(() => setConfirmAction(null), 4000);
-  return () => clearTimeout(timer);
-}, [confirmAction]);
+  useEffect(() => {
+    if (!confirmAction) return;
+    const timer = window.setTimeout(() => setConfirmAction(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmAction]);
 
-const handleClearTransactions = async () => {
-  if (confirmAction !== 'clear_txs') {
-    setConfirmAction('clear_txs');
-    return;
-  }
-  await clearCycleTransactions(cycle);
-  setConfirmAction(null);
-  onNotify('Current cycle transactions cleared');
-};
-
-const handleFactoryReset = async () => {
-  if (confirmAction !== 'factory_reset') {
-    setConfirmAction('factory_reset');
-    return;
-  }
-  await factoryResetAllData();
-  setConfirmAction(null);
-};
-  const today = getLocalDateString();
-
-  // Active Cycle Form
+  // Active Cycle Form (re-initialized cleanly via parent key when cycle changes)
   const [totalBudget, setTotalBudget] = useState(
-    String(cycle.totalBudget ?? cycle.initialOnHand + cycle.initialBank)
+    String(
+      cycle.totalBudget ??
+        roundCurrency(cycle.initialOnHand + cycle.initialBank)
+    )
   );
   const [endDate, setEndDate] = useState(cycle.endDate);
   const [bufferPercent, setBufferPercent] = useState(cycle.bufferPercent);
@@ -84,82 +68,129 @@ const handleFactoryReset = async () => {
   // New Cycle Modal
   const [newCycleOpen, setNewCycleOpen] = useState(false);
   const [newBudget, setNewBudget] = useState('3000');
-  const [newEndDate, setNewEndDate] = useState(getLocalDateString(14));
+  const [newEndDate, setNewEndDate] = useState(() => getLocalDateString(14));
   const [carryOverBalances, setCarryOverBalances] = useState(true);
-  const [newCash, setNewCash] = useState(String(currentOnHand));
-  const [newBank, setNewBank] = useState(String(currentBank));
+  const [newCash, setNewCash] = useState(String(Math.max(0, currentOnHand)));
+  const [newBank, setNewBank] = useState(String(Math.max(0, currentBank)));
 
-  // Preferences Form
-  const [tags, setTags] = useState<string[]>(settings.tags);
+  // Preferences Form (derived directly from live Dexie settings)
+  const tags = settings.tags;
+  const defaultAccount = settings.defaultAccount;
   const [newTagInput, setNewTagInput] = useState('');
-  const [defaultAccount, setDefaultAccount] = useState<Account>(
-    settings.defaultAccount
-  );
 
   // Backup & Storage State
   const [isPersisted, setIsPersisted] = useState<boolean | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    setTotalBudget(
-      String(cycle.totalBudget ?? cycle.initialOnHand + cycle.initialBank)
-    );
-    setEndDate(cycle.endDate);
-    setBufferPercent(cycle.bufferPercent);
-  }, [cycle]);
+    if (!newCycleOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setNewCycleOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [newCycleOpen]);
 
   useEffect(() => {
-    setTags(settings.tags);
-    setDefaultAccount(settings.defaultAccount);
-  }, [settings]);
-
-  useEffect(() => {
-    navigator.storage?.persisted?.().then(setIsPersisted);
+    if (navigator.storage?.persisted) {
+      navigator.storage
+        .persisted()
+        .then(setIsPersisted)
+        .catch(() => setIsPersisted(false));
+    }
   }, []);
+
+  const handleClearTransactions = async () => {
+    if (confirmAction !== 'clear_txs') {
+      setConfirmAction('clear_txs');
+      return;
+    }
+    try {
+      await clearCycleTransactions(cycle);
+      setConfirmAction(null);
+      onNotify('Current cycle transactions cleared');
+    } catch {
+      onNotify('Unable to clear transactions');
+    }
+  };
+
+  const handleFactoryReset = async () => {
+    if (confirmAction !== 'factory_reset') {
+      setConfirmAction('factory_reset');
+      return;
+    }
+    try {
+      await factoryResetAllData();
+      setConfirmAction(null);
+    } catch {
+      onNotify('Unable to reset data');
+    }
+  };
 
   const handleSaveCycle = async (e: React.FormEvent) => {
     e.preventDefault();
-    const parsedBudget = Math.max(0, Number(totalBudget) || 0);
-    await updateCycleConfig(cycle.id, {
-      totalBudget: parsedBudget,
-      endDate,
-      bufferPercent,
-    });
-    onNotify('Cycle settings updated');
+    try {
+      const parsedBudget = Math.max(0, roundCurrency(Number(totalBudget) || 0));
+      await updateCycleConfig(cycle.id, {
+        totalBudget: parsedBudget,
+        endDate,
+        bufferPercent,
+      });
+      onNotify('Cycle settings updated');
+    } catch {
+      onNotify('Unable to update cycle settings');
+    }
   };
 
   const handleAddTag = async () => {
     const cleaned = newTagInput.trim();
     if (!cleaned || tags.includes(cleaned)) return;
-    const updated = [...tags, cleaned];
-    setTags(updated);
-    setNewTagInput('');
-    await saveSettings(updated, defaultAccount);
+    try {
+      const updated = [...tags, cleaned];
+      setNewTagInput('');
+      await saveSettings(updated, defaultAccount);
+    } catch {
+      onNotify('Unable to save tag');
+    }
   };
 
   const handleRemoveTag = async (target: string) => {
-    const updated = tags.filter((t) => t !== target);
-    const finalTags = updated.length > 0 ? updated : DEFAULT_TAGS;
-    setTags(finalTags);
-    await saveSettings(finalTags, defaultAccount);
+    try {
+      const updated = tags.filter((t) => t !== target);
+      const finalTags = updated.length > 0 ? updated : DEFAULT_TAGS;
+      await saveSettings(finalTags, defaultAccount);
+    } catch {
+      onNotify('Unable to update tags');
+    }
   };
 
   const handleDefaultAccountChange = async (acc: Account) => {
-    setDefaultAccount(acc);
-    await saveSettings(tags, acc);
-    onNotify(`Default set to ${acc === 'on_hand' ? 'On-Hand Cash' : 'Bank'}`);
+    try {
+      await saveSettings(tags, acc);
+      onNotify(
+        `Default set to ${acc === 'on_hand' ? 'On-Hand Cash' : 'Bank'}`
+      );
+    } catch {
+      onNotify('Unable to save preference');
+    }
   };
 
   const handleExport = async () => {
-    const json = await exportBackupJSON();
-    const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `runway-backup-${today}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    onNotify('Backup exported');
+    try {
+      const json = await exportBackupJSON();
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `runway-backup-${today}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      onNotify('Backup exported');
+    } catch {
+      onNotify('Unable to export backup');
+    }
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -178,16 +209,29 @@ const handleFactoryReset = async () => {
 
   const handleCreateNewCycle = async (e: React.FormEvent) => {
     e.preventDefault();
-    await startNewCycle(cycle, {
-      totalBudget: Math.max(0, Number(newBudget) || 0),
-      endDate: newEndDate,
-      initialOnHand: carryOverBalances ? currentOnHand : Number(newCash) || 0,
-      initialBank: carryOverBalances ? currentBank : Number(newBank) || 0,
-      bufferPercent,
-    });
-    setNewCycleOpen(false);
-    onNotify('Started new budget cycle');
+    try {
+      await startNewCycle(cycle, {
+        totalBudget: Math.max(0, roundCurrency(Number(newBudget) || 0)),
+        endDate: newEndDate < today ? today : newEndDate,
+        initialOnHand: carryOverBalances
+          ? Math.max(0, currentOnHand)
+          : Math.max(0, Number(newCash) || 0),
+        initialBank: carryOverBalances
+          ? Math.max(0, currentBank)
+          : Math.max(0, Number(newBank) || 0),
+        bufferPercent,
+      });
+      setNewCycleOpen(false);
+      onNotify('Started new budget cycle');
+    } catch {
+      onNotify('Unable to start new cycle');
+    }
   };
+
+  const minEditableEndDate = cycle.endDate < today ? cycle.endDate : today;
+  const previewBufferReserve = roundCurrency(
+    Math.max(0, Number(totalBudget) || 0) * (bufferPercent / 100)
+  );
 
   return (
     <div className="space-y-5">
@@ -203,8 +247,9 @@ const handleFactoryReset = async () => {
           <button
             type="button"
             onClick={() => {
-              setNewCash(String(currentOnHand));
-              setNewBank(String(currentBank));
+              setNewCash(String(Math.max(0, currentOnHand)));
+              setNewBank(String(Math.max(0, currentBank)));
+              setNewEndDate(getLocalDateString(14));
               setNewCycleOpen(true);
             }}
             className="text-xs font-semibold text-emerald-400 flex items-center gap-1"
@@ -220,6 +265,8 @@ const handleFactoryReset = async () => {
           <input
             type="number"
             inputMode="decimal"
+            min={0}
+            step="any"
             value={totalBudget}
             onChange={(e) => setTotalBudget(e.target.value)}
             className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2.5 text-base tabular-nums"
@@ -234,7 +281,7 @@ const handleFactoryReset = async () => {
           <input
             type="date"
             value={endDate}
-            min={today}
+            min={minEditableEndDate}
             onChange={(e) => setEndDate(e.target.value)}
             className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2.5 text-base"
           />
@@ -243,8 +290,11 @@ const handleFactoryReset = async () => {
         <div>
           <div className="flex justify-between text-xs mb-1">
             <span className="text-slate-400">Safety Buffer Reserve</span>
-            <span className="font-semibold text-emerald-400">
+            <span className="font-semibold text-emerald-400 tabular-nums">
               {bufferPercent}%
+              {bufferPercent > 0
+                ? ` (฿${previewBufferReserve.toLocaleString()})`
+                : ''}
             </span>
           </div>
           <input
@@ -322,6 +372,12 @@ const handleFactoryReset = async () => {
               placeholder="New tag (e.g., BTS, 7-Eleven)"
               value={newTagInput}
               onChange={(e) => setNewTagInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleAddTag();
+                }
+              }}
               maxLength={20}
               className="flex-1 rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs"
             />
@@ -343,9 +399,22 @@ const handleFactoryReset = async () => {
             Data & Backup
           </h2>
           {isPersisted !== null && (
-            <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">
-              <ShieldCheck className="w-3.5 h-3.5" />
-              {isPersisted ? 'Storage Protected' : 'Local Storage'}
+            <span
+              className={`inline-flex items-center gap-1 text-[11px] ${
+                isPersisted ? 'text-emerald-400' : 'text-slate-400'
+              }`}
+            >
+              {isPersisted ? (
+                <>
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  Storage Protected
+                </>
+              ) : (
+                <>
+                  <HardDrive className="w-3.5 h-3.5" />
+                  Local Storage (Unpinned)
+                </>
+              )}
             </span>
           )}
         </div>
@@ -374,59 +443,71 @@ const handleFactoryReset = async () => {
           />
         </div>
       </section>
-        {/* 4. Danger Zone (Two-Step Protected) */}
-        <section className="rounded-2xl bg-slate-900 border border-rose-500/30 p-5 space-y-3">
+
+      {/* 4. Danger Zone (Two-Step Protected) */}
+      <section className="rounded-2xl bg-slate-900 border border-rose-500/30 p-5 space-y-3">
         <div className="flex items-center gap-1.5 text-rose-400">
-            <AlertTriangle className="w-4 h-4" />
-            <h2 className="text-xs uppercase tracking-wider font-semibold">
+          <AlertTriangle className="w-4 h-4" />
+          <h2 className="text-xs uppercase tracking-wider font-semibold">
             Danger Zone
-            </h2>
+          </h2>
         </div>
         <p className="text-[11px] text-slate-400">
-            Destructive actions require two taps to confirm. Export a JSON backup
-            first if you want to keep a copy.
+          Destructive actions require two taps to confirm. Export a JSON backup
+          first if you want to keep a copy.
         </p>
 
         <div className="space-y-2 pt-1">
-            <button
+          <button
             type="button"
             onClick={handleClearTransactions}
             className={`w-full py-2.5 px-3.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 border transition ${
-                confirmAction === 'clear_txs'
+              confirmAction === 'clear_txs'
                 ? 'bg-rose-500 border-rose-500 text-white'
                 : 'bg-slate-950 border-rose-500/30 text-rose-300'
             }`}
-            >
+          >
             <RotateCcw className="w-3.5 h-3.5" />
             {confirmAction === 'clear_txs'
-                ? 'Tap again to clear all transactions'
-                : 'Clear Current Cycle Transactions'}
-            </button>
+              ? 'Tap again to clear all transactions'
+              : 'Clear Current Cycle Transactions'}
+          </button>
 
-            <button
+          <button
             type="button"
             onClick={handleFactoryReset}
             className={`w-full py-2.5 px-3.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 border transition ${
-                confirmAction === 'factory_reset'
+              confirmAction === 'factory_reset'
                 ? 'bg-rose-600 border-rose-600 text-white'
                 : 'bg-slate-950 border-rose-500/30 text-rose-300'
             }`}
-            >
+          >
             <Trash2 className="w-3.5 h-3.5" />
             {confirmAction === 'factory_reset'
-                ? 'Tap again to wipe everything'
-                : 'Factory Reset All Data'}
-            </button>
+              ? 'Tap again to wipe everything'
+              : 'Factory Reset All Data'}
+          </button>
         </div>
-        </section>
+      </section>
+
       {/* New Cycle Modal */}
       {newCycleOpen && (
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-5 z-50">
+        <div
+          className="fixed inset-0 bg-black/60 flex items-center justify-center p-5 z-50"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setNewCycleOpen(false);
+          }}
+        >
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="new-cycle-modal-title"
             onSubmit={handleCreateNewCycle}
-            className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4"
+            className="w-full max-w-sm max-h-[90dvh] overflow-y-auto bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4"
           >
-            <h3 className="text-lg font-bold">Start New Cycle</h3>
+            <h3 id="new-cycle-modal-title" className="text-lg font-bold">
+              Start New Cycle
+            </h3>
             <label className="block">
               <span className="text-xs text-slate-400">
                 New Spending Budget (฿)
@@ -434,6 +515,8 @@ const handleFactoryReset = async () => {
               <input
                 type="number"
                 inputMode="decimal"
+                min={0}
+                step="any"
                 value={newBudget}
                 onChange={(e) => setNewBudget(e.target.value)}
                 className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 p-3 text-base tabular-nums"
@@ -457,7 +540,8 @@ const handleFactoryReset = async () => {
                 onChange={(e) => setCarryOverBalances(e.target.checked)}
                 className="accent-emerald-500 w-4 h-4"
               />
-              Carry over current Cash (฿{currentOnHand}) & Bank (฿{currentBank})
+              Carry over current Cash (฿{currentOnHand.toLocaleString()}) & Bank
+              (฿{currentBank.toLocaleString()})
             </label>
 
             {!carryOverBalances && (
@@ -467,6 +551,8 @@ const handleFactoryReset = async () => {
                   <input
                     type="number"
                     inputMode="decimal"
+                    min={0}
+                    step="any"
                     value={newCash}
                     onChange={(e) => setNewCash(e.target.value)}
                     className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 p-2.5 text-sm"
@@ -477,6 +563,8 @@ const handleFactoryReset = async () => {
                   <input
                     type="number"
                     inputMode="decimal"
+                    min={0}
+                    step="any"
                     value={newBank}
                     onChange={(e) => setNewBank(e.target.value)}
                     className="mt-1 w-full rounded-xl bg-slate-950 border border-slate-800 p-2.5 text-sm"

@@ -4,28 +4,103 @@ import {
   type Account,
   type AppSettings,
   type BudgetCycle,
+  type DailySnapshot,
   type Transaction,
+  type TxType,
 } from './schema';
 import {
   calculateMorningLock,
   computeBalances,
   getLocalDateString,
+  isValidIsoDate,
+  roundCurrency,
 } from '../logic/allowance';
 
-export async function refreshTodaySnapshot(cycle: BudgetCycle) {
-  const today = getLocalDateString();
-  const txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
-  const { startOfDayTotal, lockedAllowance } = calculateMorningLock(
-    cycle,
-    txs,
-    today
-  );
+const VALID_ACCOUNTS = new Set<Account>(['on_hand', 'bank']);
+const VALID_TX_TYPES = new Set<TxType>([
+  'spend',
+  'transfer',
+  'income',
+  'sync_adjustment',
+]);
 
-  await db.dailySnapshots.put({
-    date: today,
-    cycleId: cycle.id,
-    startOfDayTotal,
-    lockedAllowance,
+function isFiniteNumber(val: unknown): val is number {
+  return typeof val === 'number' && Number.isFinite(val);
+}
+
+function assertSufficientBalance(
+  cycle: BudgetCycle,
+  existingTxs: Transaction[],
+  candidate: Pick<Transaction, 'type' | 'amount' | 'account'>,
+  excludeTxId?: string
+) {
+  if (candidate.type !== 'spend' && candidate.type !== 'transfer') {
+    return;
+  }
+  const baseTxs = excludeTxId
+    ? existingTxs.filter((t) => t.id !== excludeTxId)
+    : existingTxs;
+  const balances = computeBalances(cycle, baseTxs);
+  const available =
+    candidate.account === 'on_hand' ? balances.onHand : balances.bank;
+  const amount = roundCurrency(candidate.amount);
+
+  if (amount > available) {
+    const label =
+      candidate.account === 'on_hand' ? 'On-Hand Cash' : 'Bank Account';
+    throw new Error(
+      `Insufficient ${label} balance (฿${available.toLocaleString()} available).`
+    );
+  }
+}
+
+function assertValidResultingBalances(
+  cycle: BudgetCycle,
+  beforeTxs: Transaction[],
+  afterTxs: Transaction[]
+) {
+  const before = computeBalances(cycle, beforeTxs);
+  const after = computeBalances(cycle, afterTxs);
+
+  if (after.onHand < 0 && after.onHand < before.onHand) {
+    throw new Error(
+      `Insufficient On-Hand Cash balance (฿${Math.max(0, before.onHand).toLocaleString()} available).`
+    );
+  }
+  if (after.bank < 0 && after.bank < before.bank) {
+    throw new Error(
+      `Insufficient Bank Account balance (฿${Math.max(0, before.bank).toLocaleString()} available).`
+    );
+  }
+}
+
+function affectsMorningLock(tx: Pick<Transaction, 'effectiveDate' | 'type'>, today: string): boolean {
+  return (
+    tx.effectiveDate < today ||
+    tx.type === 'income' ||
+    tx.type === 'sync_adjustment'
+  );
+}
+
+export async function refreshTodaySnapshot(cycle: BudgetCycle) {
+  await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
+    const today = getLocalDateString();
+    const txs = await db.transactions
+      .where('cycleId')
+      .equals(cycle.id)
+      .toArray();
+    const { startOfDayTotal, lockedAllowance } = calculateMorningLock(
+      cycle,
+      txs,
+      today
+    );
+
+    await db.dailySnapshots.put({
+      date: today,
+      cycleId: cycle.id,
+      startOfDayTotal,
+      lockedAllowance,
+    });
   });
 }
 
@@ -33,18 +108,36 @@ export async function addTransaction(
   cycle: BudgetCycle,
   data: Omit<Transaction, 'id' | 'cycleId' | 'createdAt'>
 ): Promise<string> {
-  const id = crypto.randomUUID();
-  await db.transactions.add({
-    ...data,
-    id,
-    cycleId: cycle.id,
-    createdAt: Date.now(),
-  });
+  return db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
+    const existingTxs = await db.transactions
+      .where('cycleId')
+      .equals(cycle.id)
+      .toArray();
+    const normalizedAmount = roundCurrency(data.amount);
+    assertSufficientBalance(cycle, existingTxs, {
+      type: data.type,
+      amount: normalizedAmount,
+      account: data.account,
+    });
 
-  if (data.effectiveDate < getLocalDateString()) {
-    await refreshTodaySnapshot(cycle);
-  }
-  return id;
+    const id = crypto.randomUUID();
+    const newTx: Transaction = {
+      ...data,
+      amount: normalizedAmount,
+      id,
+      cycleId: cycle.id,
+      createdAt: Date.now(),
+    };
+    assertValidResultingBalances(cycle, existingTxs, [...existingTxs, newTx]);
+
+    await db.transactions.add(newTx);
+
+    const today = getLocalDateString();
+    if (affectsMorningLock(newTx, today)) {
+      await refreshTodaySnapshot(cycle);
+    }
+    return id;
+  });
 }
 
 export async function updateTransaction(
@@ -52,42 +145,109 @@ export async function updateTransaction(
   txId: string,
   updates: Omit<Transaction, 'id' | 'cycleId' | 'createdAt'>
 ) {
-  const existing = await db.transactions.get(txId);
-  if (!existing) return;
+  await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
+    const existing = await db.transactions.get(txId);
+    if (!existing) return;
 
-  const today = getLocalDateString();
-  const affectsPast =
-    existing.effectiveDate < today || updates.effectiveDate < today;
+    const existingTxs = await db.transactions
+      .where('cycleId')
+      .equals(cycle.id)
+      .toArray();
+    const normalizedAmount = roundCurrency(updates.amount);
+    assertSufficientBalance(
+      cycle,
+      existingTxs,
+      {
+        type: updates.type,
+        amount: normalizedAmount,
+        account: updates.account,
+      },
+      txId
+    );
 
-  await db.transactions.update(txId, updates);
+    const updatedTx: Transaction = {
+      ...existing,
+      ...updates,
+      amount: normalizedAmount,
+    };
+    const afterTxs = existingTxs.map((t) => (t.id === txId ? updatedTx : t));
+    assertValidResultingBalances(cycle, existingTxs, afterTxs);
 
-  if (affectsPast) {
-    await refreshTodaySnapshot(cycle);
-  }
+    const today = getLocalDateString();
+    const shouldRefreshLock =
+      affectsMorningLock(existing, today) ||
+      affectsMorningLock(updatedTx, today);
+
+    await db.transactions.update(txId, {
+      ...updates,
+      amount: normalizedAmount,
+    });
+
+    if (shouldRefreshLock) {
+      await refreshTodaySnapshot(cycle);
+    }
+  });
 }
 
 export async function deleteTransaction(
   cycle: BudgetCycle,
   txId: string
 ): Promise<Transaction | undefined> {
-  const tx = await db.transactions.get(txId);
-  if (!tx) return undefined;
+  return db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
+    const tx = await db.transactions.get(txId);
+    if (!tx) return undefined;
 
-  await db.transactions.delete(txId);
-  if (tx.effectiveDate < getLocalDateString()) {
-    await refreshTodaySnapshot(cycle);
-  }
-  return tx;
+    await db.transactions.delete(txId);
+    const today = getLocalDateString();
+    if (affectsMorningLock(tx, today)) {
+      await refreshTodaySnapshot(cycle);
+    }
+    return tx;
+  });
 }
 
 export async function restoreTransaction(
   cycle: BudgetCycle,
   tx: Transaction
 ) {
-  await db.transactions.put(tx);
-  if (tx.effectiveDate < getLocalDateString()) {
-    await refreshTodaySnapshot(cycle);
-  }
+  await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
+    const existing = await db.transactions.get(tx.id);
+    const existingTxs = await db.transactions
+      .where('cycleId')
+      .equals(cycle.id)
+      .toArray();
+    const normalizedAmount = roundCurrency(tx.amount);
+    const normalizedTx: Transaction = {
+      ...tx,
+      amount: normalizedAmount,
+    };
+
+    assertSufficientBalance(
+      cycle,
+      existingTxs,
+      {
+        type: normalizedTx.type,
+        amount: normalizedTx.amount,
+        account: normalizedTx.account,
+      },
+      normalizedTx.id
+    );
+
+    const afterTxs = [
+      ...existingTxs.filter((t) => t.id !== normalizedTx.id),
+      normalizedTx,
+    ];
+    assertValidResultingBalances(cycle, existingTxs, afterTxs);
+
+    await db.transactions.put(normalizedTx);
+    const today = getLocalDateString();
+    if (
+      affectsMorningLock(normalizedTx, today) ||
+      (existing !== undefined && affectsMorningLock(existing, today))
+    ) {
+      await refreshTodaySnapshot(cycle);
+    }
+  });
 }
 
 export async function syncActualBalances(
@@ -96,53 +256,74 @@ export async function syncActualBalances(
   actualBank: number,
   deductMissingFromBudget: boolean
 ) {
-  const txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
-  const current = computeBalances(cycle, txs);
-  const yesterday = getLocalDateString(-1);
+  await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
+    const safeOnHand = Math.max(0, roundCurrency(actualOnHand));
+    const safeBank = Math.max(0, roundCurrency(actualBank));
 
-  const diffOnHand = actualOnHand - current.onHand;
-  const diffBank = actualBank - current.bank;
+    const txs = await db.transactions
+      .where('cycleId')
+      .equals(cycle.id)
+      .toArray();
+    const current = computeBalances(cycle, txs);
+    const yesterday = getLocalDateString(-1);
+    const effectiveDate =
+      yesterday < cycle.startDate ? cycle.startDate : yesterday;
 
-  if (diffOnHand !== 0) {
-    await db.transactions.add({
-      id: crypto.randomUUID(),
-      cycleId: cycle.id,
-      type: 'sync_adjustment',
-      amount: diffOnHand,
-      account: 'on_hand',
-      affectsBudget: deductMissingFromBudget && diffOnHand < 0,
-      tag: 'Balance Sync',
-      effectiveDate: yesterday,
-      createdAt: Date.now(),
-    });
-  }
+    const diffOnHand = roundCurrency(safeOnHand - current.onHand);
+    const diffBank = roundCurrency(safeBank - current.bank);
 
-  if (diffBank !== 0) {
-    await db.transactions.add({
-      id: crypto.randomUUID(),
-      cycleId: cycle.id,
-      type: 'sync_adjustment',
-      amount: diffBank,
-      account: 'bank',
-      affectsBudget: deductMissingFromBudget && diffBank < 0,
-      tag: 'Balance Sync',
-      effectiveDate: yesterday,
-      createdAt: Date.now(),
-    });
-  }
+    if (diffOnHand !== 0) {
+      await db.transactions.add({
+        id: crypto.randomUUID(),
+        cycleId: cycle.id,
+        type: 'sync_adjustment',
+        amount: diffOnHand,
+        account: 'on_hand',
+        affectsBudget: deductMissingFromBudget && diffOnHand < 0,
+        tag: 'Balance Sync',
+        effectiveDate,
+        createdAt: Date.now(),
+      });
+    }
 
-  await refreshTodaySnapshot(cycle);
+    if (diffBank !== 0) {
+      await db.transactions.add({
+        id: crypto.randomUUID(),
+        cycleId: cycle.id,
+        type: 'sync_adjustment',
+        amount: diffBank,
+        account: 'bank',
+        affectsBudget: deductMissingFromBudget && diffBank < 0,
+        tag: 'Balance Sync',
+        effectiveDate,
+        createdAt: Date.now(),
+      });
+    }
+
+    await refreshTodaySnapshot(cycle);
+  });
 }
 
 export async function updateCycleConfig(
   cycleId: string,
   updates: Pick<BudgetCycle, 'totalBudget' | 'endDate' | 'bufferPercent'>
 ) {
-  await db.cycles.update(cycleId, updates);
-  const updated = await db.cycles.get(cycleId);
-  if (updated) {
-    await refreshTodaySnapshot(updated);
-  }
+  await db.transaction(
+    'rw',
+    db.cycles,
+    db.transactions,
+    db.dailySnapshots,
+    async () => {
+      await db.cycles.update(cycleId, {
+        ...updates,
+        totalBudget: Math.max(0, roundCurrency(updates.totalBudget)),
+      });
+      const updated = await db.cycles.get(cycleId);
+      if (updated) {
+        await refreshTodaySnapshot(updated);
+      }
+    }
+  );
 }
 
 export async function startNewCycle(
@@ -155,33 +336,45 @@ export async function startNewCycle(
     bufferPercent: number;
   }
 ) {
-  if (currentCycle) {
-    await db.cycles.update(currentCycle.id, { status: 'closed' });
-  }
-  const newCycle: BudgetCycle = {
-    id: crypto.randomUUID(),
-    startDate: getLocalDateString(),
-    endDate: params.endDate,
-    totalBudget: params.totalBudget,
-    initialOnHand: params.initialOnHand,
-    initialBank: params.initialBank,
-    bufferPercent: params.bufferPercent,
-    status: 'active',
-  };
-  await db.cycles.add(newCycle);
-  await refreshTodaySnapshot(newCycle);
+  await db.transaction(
+    'rw',
+    db.cycles,
+    db.transactions,
+    db.dailySnapshots,
+    async () => {
+      if (currentCycle) {
+        await db.cycles.update(currentCycle.id, { status: 'closed' });
+      }
+      await db.cycles
+        .where('status')
+        .equals('active')
+        .modify({ status: 'closed' });
+
+      const startDay = getLocalDateString();
+      const newCycle: BudgetCycle = {
+        id: crypto.randomUUID(),
+        startDate: startDay,
+        endDate: params.endDate < startDay ? startDay : params.endDate,
+        totalBudget: Math.max(0, roundCurrency(params.totalBudget)),
+        initialOnHand: Math.max(0, roundCurrency(params.initialOnHand)),
+        initialBank: Math.max(0, roundCurrency(params.initialBank)),
+        bufferPercent: Math.min(100, Math.max(0, params.bufferPercent)),
+        status: 'active',
+      };
+      await db.cycles.add(newCycle);
+      await refreshTodaySnapshot(newCycle);
+    }
+  );
 }
 
 export async function saveSettings(
   tags: string[],
-  defaultAccount: Account,
-  readOnly = false
+  defaultAccount: Account
 ): Promise<void> {
   const settings: AppSettings = {
     id: 'default',
     tags: tags.length > 0 ? tags : DEFAULT_TAGS,
     defaultAccount,
-    readOnly,
   };
   await db.settings.put(settings);
 }
@@ -194,17 +387,240 @@ export async function exportBackupJSON(): Promise<string> {
     db.settings.toArray(),
   ]);
   return JSON.stringify(
-    { version: 2, exportedAt: new Date().toISOString(), cycles, transactions, dailySnapshots, settings },
+    {
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      cycles,
+      transactions,
+      dailySnapshots,
+      settings,
+    },
     null,
     2
   );
 }
 
-export async function importBackupJSON(rawJson: string): Promise<void> {
-  const parsed = JSON.parse(rawJson);
-  if (!Array.isArray(parsed.cycles) || !Array.isArray(parsed.transactions)) {
+function validateAndNormalizeBackup(parsed: unknown): {
+  cycles: BudgetCycle[];
+  transactions: Transaction[];
+  dailySnapshots: DailySnapshot[];
+  settings: AppSettings[];
+} {
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    !Array.isArray((parsed as Record<string, unknown>).cycles) ||
+    !Array.isArray((parsed as Record<string, unknown>).transactions)
+  ) {
     throw new Error('Invalid backup file format.');
   }
+
+  const raw = parsed as {
+    cycles: unknown[];
+    transactions: unknown[];
+    dailySnapshots?: unknown;
+    settings?: unknown;
+  };
+
+  if (
+    raw.dailySnapshots !== undefined &&
+    !Array.isArray(raw.dailySnapshots)
+  ) {
+    throw new Error('Invalid dailySnapshots in backup.');
+  }
+  if (raw.settings !== undefined && !Array.isArray(raw.settings)) {
+    throw new Error('Invalid settings in backup.');
+  }
+
+  const cycleIds = new Set<string>();
+  let activeCount = 0;
+  const cycles: BudgetCycle[] = raw.cycles.map((item) => {
+    if (!item || typeof item !== 'object') {
+      throw new Error('Invalid cycle record.');
+    }
+    const c = item as Record<string, unknown>;
+    if (typeof c.id !== 'string' || !c.id.trim() || cycleIds.has(c.id)) {
+      throw new Error('Invalid or duplicate cycle id.');
+    }
+    if (!isValidIsoDate(c.startDate) || !isValidIsoDate(c.endDate)) {
+      throw new Error('Invalid cycle startDate or endDate.');
+    }
+    if (c.startDate > c.endDate) {
+      throw new Error('Cycle startDate cannot be after endDate.');
+    }
+    if (!isFiniteNumber(c.initialOnHand) || !isFiniteNumber(c.initialBank)) {
+      throw new Error('Invalid cycle initial balances.');
+    }
+    if (
+      c.totalBudget !== undefined &&
+      (!isFiniteNumber(c.totalBudget) || c.totalBudget < 0)
+    ) {
+      throw new Error('Invalid cycle totalBudget.');
+    }
+    const fallbackBudget = roundCurrency(c.initialOnHand + c.initialBank);
+    if (c.totalBudget === undefined && fallbackBudget < 0) {
+      throw new Error('Invalid legacy cycle budget.');
+    }
+    const bufferPercent =
+      c.bufferPercent === undefined ? 0 : c.bufferPercent;
+    if (
+      !isFiniteNumber(bufferPercent) ||
+      bufferPercent < 0 ||
+      bufferPercent > 100
+    ) {
+      throw new Error('Invalid cycle bufferPercent.');
+    }
+    if (c.status !== 'active' && c.status !== 'closed') {
+      throw new Error('Invalid cycle status.');
+    }
+    if (c.status === 'active') {
+      activeCount += 1;
+      if (activeCount > 1) {
+        throw new Error('Backup cannot contain multiple active cycles.');
+      }
+    }
+
+    cycleIds.add(c.id);
+    return {
+      id: c.id,
+      startDate: c.startDate,
+      endDate: c.endDate,
+      totalBudget:
+        c.totalBudget !== undefined
+          ? roundCurrency(c.totalBudget)
+          : fallbackBudget,
+      initialOnHand: roundCurrency(c.initialOnHand),
+      initialBank: roundCurrency(c.initialBank),
+      bufferPercent,
+      status: c.status,
+    };
+  });
+
+  const txIds = new Set<string>();
+  const transactions: Transaction[] = raw.transactions.map((item) => {
+    if (!item || typeof item !== 'object') {
+      throw new Error('Invalid transaction record.');
+    }
+    const t = item as Record<string, unknown>;
+    if (typeof t.id !== 'string' || !t.id.trim() || txIds.has(t.id)) {
+      throw new Error('Invalid or duplicate transaction id.');
+    }
+    if (typeof t.cycleId !== 'string' || !t.cycleId.trim()) {
+      throw new Error('Invalid transaction cycleId.');
+    }
+    if (typeof t.type !== 'string' || !VALID_TX_TYPES.has(t.type as TxType)) {
+      throw new Error('Invalid transaction type.');
+    }
+    const txType = t.type as TxType;
+    if (!isFiniteNumber(t.amount) || t.amount === 0) {
+      throw new Error('Invalid transaction amount.');
+    }
+    if (txType !== 'sync_adjustment' && t.amount <= 0) {
+      throw new Error('Transaction amount must be positive.');
+    }
+    if (
+      typeof t.account !== 'string' ||
+      !VALID_ACCOUNTS.has(t.account as Account)
+    ) {
+      throw new Error('Invalid transaction account.');
+    }
+    if (
+      t.toAccount !== undefined &&
+      (typeof t.toAccount !== 'string' ||
+        !VALID_ACCOUNTS.has(t.toAccount as Account))
+    ) {
+      throw new Error('Invalid transaction toAccount.');
+    }
+    if (!isValidIsoDate(t.effectiveDate)) {
+      throw new Error('Invalid transaction effectiveDate.');
+    }
+    if (!isFiniteNumber(t.createdAt)) {
+      throw new Error('Invalid transaction createdAt.');
+    }
+
+    txIds.add(t.id);
+    return {
+      id: t.id,
+      cycleId: t.cycleId,
+      type: txType,
+      amount: roundCurrency(t.amount),
+      account: t.account as Account,
+      toAccount: t.toAccount as Account | undefined,
+      affectsBudget:
+        typeof t.affectsBudget === 'boolean'
+          ? t.affectsBudget
+          : txType === 'spend',
+      tag: typeof t.tag === 'string' && t.tag.trim() ? t.tag : undefined,
+      note: typeof t.note === 'string' && t.note.trim() ? t.note : undefined,
+      effectiveDate: t.effectiveDate,
+      createdAt: t.createdAt,
+    };
+  });
+
+  const snapDates = new Set<string>();
+  const dailySnapshots: DailySnapshot[] = Array.isArray(raw.dailySnapshots)
+    ? raw.dailySnapshots.map((item) => {
+        if (!item || typeof item !== 'object') {
+          throw new Error('Invalid dailySnapshot record.');
+        }
+        const s = item as Record<string, unknown>;
+        if (!isValidIsoDate(s.date) || snapDates.has(s.date)) {
+          throw new Error('Invalid or duplicate dailySnapshot date.');
+        }
+        if (typeof s.cycleId !== 'string' || !s.cycleId.trim()) {
+          throw new Error('Invalid dailySnapshot cycleId.');
+        }
+        if (
+          !isFiniteNumber(s.startOfDayTotal) ||
+          !isFiniteNumber(s.lockedAllowance)
+        ) {
+          throw new Error('Invalid dailySnapshot amounts.');
+        }
+        snapDates.add(s.date);
+        return {
+          date: s.date,
+          cycleId: s.cycleId,
+          startOfDayTotal: roundCurrency(s.startOfDayTotal),
+          lockedAllowance: Math.max(0, Math.floor(s.lockedAllowance)),
+        };
+      })
+    : [];
+
+  const settings: AppSettings[] = Array.isArray(raw.settings)
+    ? raw.settings.map((item) => {
+        if (!item || typeof item !== 'object') {
+          throw new Error('Invalid settings record.');
+        }
+        const st = item as Record<string, unknown>;
+        if (st.id !== 'default') {
+          throw new Error('Invalid settings id.');
+        }
+        if (
+          !Array.isArray(st.tags) ||
+          !st.tags.every((tag) => typeof tag === 'string' && tag.trim())
+        ) {
+          throw new Error('Invalid settings tags.');
+        }
+        if (
+          typeof st.defaultAccount !== 'string' ||
+          !VALID_ACCOUNTS.has(st.defaultAccount as Account)
+        ) {
+          throw new Error('Invalid settings defaultAccount.');
+        }
+        return {
+          id: 'default',
+          tags: st.tags.length > 0 ? (st.tags as string[]) : DEFAULT_TAGS,
+          defaultAccount: st.defaultAccount as Account,
+        };
+      })
+    : [];
+
+  return { cycles, transactions, dailySnapshots, settings };
+}
+
+export async function importBackupJSON(rawJson: string): Promise<void> {
+  const parsed = JSON.parse(rawJson);
+  const validated = validateAndNormalizeBackup(parsed);
 
   await db.transaction(
     'rw',
@@ -218,29 +634,29 @@ export async function importBackupJSON(rawJson: string): Promise<void> {
       await db.dailySnapshots.clear();
       await db.settings.clear();
 
-      await db.cycles.bulkAdd(parsed.cycles);
-      await db.transactions.bulkAdd(parsed.transactions);
-      if (Array.isArray(parsed.dailySnapshots)) {
-        await db.dailySnapshots.bulkAdd(parsed.dailySnapshots);
+      await db.cycles.bulkAdd(validated.cycles);
+      await db.transactions.bulkAdd(validated.transactions);
+      if (validated.dailySnapshots.length > 0) {
+        await db.dailySnapshots.bulkAdd(validated.dailySnapshots);
       }
-      if (Array.isArray(parsed.settings)) {
-        await db.settings.bulkAdd(parsed.settings);
+      if (validated.settings.length > 0) {
+        await db.settings.bulkAdd(validated.settings);
+      }
+
+      const active = await db.cycles.where('status').equals('active').first();
+      if (active) {
+        await refreshTodaySnapshot(active);
       }
     }
   );
-
-  const active = await db.cycles.where('status').equals('active').first();
-  if (active) {
-    await refreshTodaySnapshot(active);
-  }
 }
 
 export async function clearCycleTransactions(cycle: BudgetCycle): Promise<void> {
   await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
     await db.transactions.where('cycleId').equals(cycle.id).delete();
     await db.dailySnapshots.where('cycleId').equals(cycle.id).delete();
+    await refreshTodaySnapshot(cycle);
   });
-  await refreshTodaySnapshot(cycle);
 }
 
 export async function factoryResetAllData(): Promise<void> {

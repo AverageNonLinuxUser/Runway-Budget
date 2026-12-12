@@ -1,0 +1,314 @@
+import 'fake-indexeddb/auto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { db, DEFAULT_TAGS } from './schema';
+import {
+  addTransaction,
+  clearCycleTransactions,
+  deleteTransaction,
+  exportBackupJSON,
+  factoryResetAllData,
+  importBackupJSON,
+  restoreTransaction,
+  saveSettings,
+  startNewCycle,
+  syncActualBalances,
+  updateCycleConfig,
+  updateTransaction,
+} from './repository';
+import { computeBalances } from '../logic/allowance';
+
+describe('repository integration', () => {
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 11, 5, 10, 0, 0)); // 2026-12-05 local
+    await factoryResetAllData();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function seedActiveCycle() {
+    await startNewCycle(null, {
+      totalBudget: 3000,
+      endDate: '2026-12-14', // 10 days inclusive from 2026-12-05
+      initialOnHand: 500,
+      initialBank: 5000,
+      bufferPercent: 0,
+    });
+    const cycle = await db.cycles.where('status').equals('active').first();
+    if (!cycle) throw new Error('Expected active cycle');
+    return cycle;
+  }
+
+  it('starts a new cycle, closes any prior active cycle, and creates today snapshot', async () => {
+    const first = await seedActiveCycle();
+    const snap = await db.dailySnapshots.get('2026-12-05');
+    expect(snap?.lockedAllowance).toBe(300); // 3000 / 10 days
+
+    await startNewCycle(first, {
+      totalBudget: 2000,
+      endDate: '2026-12-14',
+      initialOnHand: 400,
+      initialBank: 4000,
+      bufferPercent: 10,
+    });
+
+    const closedFirst = await db.cycles.get(first.id);
+    expect(closedFirst?.status).toBe('closed');
+
+    const active = await db.cycles.where('status').equals('active').toArray();
+    expect(active).toHaveLength(1);
+    expect(active[0].totalBudget).toBe(2000);
+
+    const updatedSnap = await db.dailySnapshots.get('2026-12-05');
+    // 2000 - 10% buffer (200) = 1800 / 10 days = 180
+    expect(updatedSnap?.lockedAllowance).toBe(180);
+  });
+
+  it('enforces sufficient account balances on add and update', async () => {
+    const cycle = await seedActiveCycle();
+
+    await expect(
+      addTransaction(cycle, {
+        type: 'spend',
+        amount: 600, // exceeds 500 on_hand
+        account: 'on_hand',
+        affectsBudget: true,
+        effectiveDate: '2026-12-05',
+      })
+    ).rejects.toThrow(/Insufficient On-Hand Cash balance/);
+
+    const txId = await addTransaction(cycle, {
+      type: 'spend',
+      amount: 400,
+      account: 'on_hand',
+      affectsBudget: true,
+      effectiveDate: '2026-12-05',
+    });
+
+    // Updating existing 400 spend to 450 should succeed (excludes own 400 first -> 500 available)
+    await updateTransaction(cycle, txId, {
+      type: 'spend',
+      amount: 450,
+      account: 'on_hand',
+      affectsBudget: true,
+      effectiveDate: '2026-12-05',
+    });
+
+    // Updating to 550 should fail
+    await expect(
+      updateTransaction(cycle, txId, {
+        type: 'spend',
+        amount: 550,
+        account: 'on_hand',
+        affectsBudget: true,
+        effectiveDate: '2026-12-05',
+      })
+    ).rejects.toThrow(/Insufficient On-Hand Cash balance/);
+  });
+
+  it('keeps today morning lock stable on same-day spend, but refreshes on backdated spend or income', async () => {
+    const cycle = await seedActiveCycle();
+
+    await addTransaction(cycle, {
+      type: 'spend',
+      amount: 200,
+      account: 'on_hand',
+      affectsBudget: true,
+      effectiveDate: '2026-12-05',
+    });
+    expect((await db.dailySnapshots.get('2026-12-05'))?.lockedAllowance).toBe(300);
+
+    // Backdated spend reduces today's start-of-day pool from 3000 to 2500 -> 250/day
+    const backdatedId = await addTransaction(cycle, {
+      type: 'spend',
+      amount: 500,
+      account: 'bank',
+      affectsBudget: true,
+      effectiveDate: '2026-12-04',
+    });
+    expect((await db.dailySnapshots.get('2026-12-05'))?.lockedAllowance).toBe(250);
+
+    // Deleting and restoring backdated spend updates and restores snapshot
+    const deleted = await deleteTransaction(cycle, backdatedId);
+    expect(deleted).toBeDefined();
+    expect((await db.dailySnapshots.get('2026-12-05'))?.lockedAllowance).toBe(300);
+
+    await restoreTransaction(cycle, deleted!);
+    expect((await db.dailySnapshots.get('2026-12-05'))?.lockedAllowance).toBe(250);
+  });
+
+  it('clamps day-one balance syncs to cycle.startDate and updates morning lock immediately, while using yesterday on later days', async () => {
+    const cycle = await seedActiveCycle(); // startDate is 2026-12-05 (today)
+    await syncActualBalances(cycle, 300, 5200, true); // -200 cash (deducted), +200 bank
+
+    const dayOneTxs = await db.transactions
+      .where('cycleId')
+      .equals(cycle.id)
+      .toArray();
+    expect(dayOneTxs).toHaveLength(2);
+    expect(dayOneTxs.every((t) => t.effectiveDate === '2026-12-05')).toBe(true);
+
+    const balances = computeBalances(cycle, dayOneTxs);
+    expect(balances.onHand).toBe(300);
+    expect(balances.bank).toBe(5200);
+    expect(balances.remainingBudget).toBe(2800);
+
+    // Day-one sync immediately updates today's locked allowance: 2800 / 10 days = 280
+    expect((await db.dailySnapshots.get('2026-12-05'))?.lockedAllowance).toBe(
+      280
+    );
+
+    // Advance clock to Day 2 (2026-12-06): sync should now stamp yesterday (2026-12-05)
+    vi.setSystemTime(new Date(2026, 11, 6, 10, 0, 0));
+    await syncActualBalances(cycle, 250, 5200, true); // another -50 cash
+    const allTxs = await db.transactions
+      .where('cycleId')
+      .equals(cycle.id)
+      .toArray();
+    expect(allTxs).toHaveLength(3);
+    expect(allTxs.every((t) => t.effectiveDate >= cycle.startDate)).toBe(true);
+  });
+
+  it('prevents negative balances during undo (restoreTransaction), income edits, and concurrent writes', async () => {
+    const cycle = await seedActiveCycle(); // onHand: 500, bank: 5000
+
+    // 1. Concurrent spend race against 500 on_hand: only one 400 spend can succeed
+    const raceResults = await Promise.allSettled([
+      addTransaction(cycle, {
+        type: 'spend',
+        amount: 400,
+        account: 'on_hand',
+        affectsBudget: true,
+        effectiveDate: '2026-12-05',
+      }),
+      addTransaction(cycle, {
+        type: 'spend',
+        amount: 400,
+        account: 'on_hand',
+        affectsBudget: true,
+        effectiveDate: '2026-12-05',
+      }),
+    ]);
+    const fulfilled = raceResults.filter((r) => r.status === 'fulfilled');
+    const rejected = raceResults.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+
+    // 2. Valid edit undo: edit the 400 spend to 450, then restore original 400 copy
+    const firstSpendId = (fulfilled[0] as PromiseFulfilledResult<string>).value;
+    const originalSpend = (await db.transactions.get(firstSpendId))!;
+    await updateTransaction(cycle, firstSpendId, {
+      type: 'spend',
+      amount: 450,
+      account: 'on_hand',
+      affectsBudget: true,
+      effectiveDate: '2026-12-05',
+    });
+    await restoreTransaction(cycle, originalSpend);
+    expect((await db.transactions.get(firstSpendId))?.amount).toBe(400);
+
+    // 3. Delete 400 spend (500 on_hand available again), spend 300 elsewhere, then try to undo delete (400 > 200)
+    const deletedSpend = await deleteTransaction(cycle, firstSpendId);
+    await addTransaction(cycle, {
+      type: 'spend',
+      amount: 300,
+      account: 'on_hand',
+      affectsBudget: true,
+      effectiveDate: '2026-12-05',
+    });
+    await expect(restoreTransaction(cycle, deletedSpend!)).rejects.toThrow(
+      /Insufficient On-Hand Cash balance/
+    );
+
+    // 4. Editing an income transaction down below already-spent funds must fail
+    const incId = await addTransaction(cycle, {
+      type: 'income',
+      amount: 500, // brings on_hand from 200 to 700
+      account: 'on_hand',
+      affectsBudget: false,
+      effectiveDate: '2026-12-05',
+    });
+    await addTransaction(cycle, {
+      type: 'spend',
+      amount: 600, // leaves 100 on_hand
+      account: 'on_hand',
+      affectsBudget: true,
+      effectiveDate: '2026-12-05',
+    });
+    await expect(
+      updateTransaction(cycle, incId, {
+        type: 'income',
+        amount: 200, // would reduce on_hand by 300 -> -200
+        account: 'on_hand',
+        affectsBudget: false,
+        effectiveDate: '2026-12-05',
+      })
+    ).rejects.toThrow(/Insufficient On-Hand Cash balance/);
+  });
+
+  it('updates cycle config, saves settings, clears cycle transactions, and resets data', async () => {
+    const cycle = await seedActiveCycle();
+    await updateCycleConfig(cycle.id, {
+      totalBudget: 4000,
+      endDate: '2026-12-14',
+      bufferPercent: 0,
+    });
+    expect((await db.dailySnapshots.get('2026-12-05'))?.lockedAllowance).toBe(400);
+
+    await saveSettings([], 'bank');
+    const savedSettings = await db.settings.get('default');
+    expect(savedSettings?.tags).toEqual(DEFAULT_TAGS);
+    expect(savedSettings?.defaultAccount).toBe('bank');
+
+    await addTransaction(cycle, {
+      type: 'spend',
+      amount: 100,
+      account: 'on_hand',
+      affectsBudget: true,
+      effectiveDate: '2026-12-05',
+    });
+    await clearCycleTransactions(cycle);
+    expect(await db.transactions.count()).toBe(0);
+  });
+
+  it('exports and imports valid JSON backups and rejects corrupted backups atomically', async () => {
+    const cycle = await seedActiveCycle();
+    await addTransaction(cycle, {
+      type: 'spend',
+      amount: 125.5,
+      account: 'on_hand',
+      affectsBudget: true,
+      tag: 'Food',
+      note: 'Pad Kra Pao',
+      effectiveDate: '2026-12-05',
+    });
+    await saveSettings(['Food', 'BTS'], 'bank');
+
+    const backupJson = await exportBackupJSON();
+
+    // Corrupt backup attempt must fail and preserve existing DB data
+    const invalidBackup = JSON.stringify({
+      version: 2,
+      cycles: [
+        { ...cycle, id: 'c1', status: 'active' },
+        { ...cycle, id: 'c2', status: 'active' }, // duplicate active cycles invalid
+      ],
+      transactions: [],
+    });
+    await expect(importBackupJSON(invalidBackup)).rejects.toThrow(
+      /multiple active cycles/
+    );
+    expect(await db.transactions.count()).toBe(1);
+
+    // Wipe and restore clean backup
+    await factoryResetAllData();
+    expect(await db.cycles.count()).toBe(0);
+
+    await importBackupJSON(backupJson);
+    expect(await db.cycles.count()).toBe(1);
+    expect(await db.transactions.count()).toBe(1);
+    expect((await db.settings.get('default'))?.tags).toEqual(['Food', 'BTS']);
+  });
+});

@@ -1,0 +1,101 @@
+import { useState } from 'react';
+import { startNewCycle } from '../db/repository';
+import { getLocalDateString, roundCurrency } from '../logic/allowance';
+
+interface OnboardingViewProps {
+  today: string;
+  onNotify: (message: string) => void;
+}
+
+export function OnboardingView({ today, onNotify }: OnboardingViewProps) {
+  const [initBudget, setInitBudget] = useState('3000');
+  const [initCash, setInitCash] = useState('500');
+  const [initBank, setInitBank] = useState('10000');
+  const [endDate, setEndDate] = useState(() => getLocalDateString(14));
+
+  const handleStartCycle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const startDay = getLocalDateString();
+      await startNewCycle(null, {
+        totalBudget: Math.max(0, roundCurrency(Number(initBudget) || 0)),
+        endDate: endDate < startDay ? startDay : endDate,
+        initialOnHand: Math.max(0, roundCurrency(Number(initCash) || 0)),
+        initialBank: Math.max(0, roundCurrency(Number(initBank) || 0)),
+        bufferPercent: 0,
+      });
+    } catch {
+      onNotify('Unable to save cycle — check device storage');
+    }
+  };
+
+  return (
+    <div className="min-h-[100dvh] w-full bg-slate-950 text-slate-100 p-6 flex flex-col justify-center items-center">
+      <div className="w-full max-w-md">
+        <h1 className="text-2xl font-bold mb-2">Start Budget Cycle</h1>
+        <p className="text-xs text-slate-400 mb-6">
+          Set your spending cap separately from your actual bank and cash
+          balances.
+        </p>
+        <form onSubmit={handleStartCycle} className="space-y-4">
+          <label className="block">
+            <span className="text-sm font-medium text-emerald-400">
+              Cycle Spending Budget (฿)
+            </span>
+            <input
+              type="number"
+              inputMode="decimal"
+              min={0}
+              step="any"
+              value={initBudget}
+              onChange={(e) => setInitBudget(e.target.value)}
+              className="mt-1 w-full rounded-xl bg-slate-900 border border-emerald-500/40 p-3 text-lg"
+            />
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-xs text-slate-400">On-Hand Cash (฿)</span>
+              <input
+                type="number"
+                inputMode="decimal"
+                min={0}
+                step="any"
+                value={initCash}
+                onChange={(e) => setInitCash(e.target.value)}
+                className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-base"
+              />
+            </label>
+            <label className="block">
+              <span className="text-xs text-slate-400">Bank Account (฿)</span>
+              <input
+                type="number"
+                inputMode="decimal"
+                min={0}
+                step="any"
+                value={initBank}
+                onChange={(e) => setInitBank(e.target.value)}
+                className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-base"
+              />
+            </label>
+          </div>
+          <label className="block">
+            <span className="text-sm text-slate-400">Deadline Date</span>
+            <input
+              type="date"
+              value={endDate}
+              min={today}
+              onChange={(e) => setEndDate(e.target.value)}
+              className="mt-1 w-full rounded-xl bg-slate-900 border border-slate-800 p-3 text-lg"
+            />
+          </label>
+          <button
+            type="submit"
+            className="w-full py-3.5 rounded-xl bg-emerald-500 text-slate-950 font-semibold text-lg"
+          >
+            Start Runway
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}

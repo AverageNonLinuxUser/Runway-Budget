@@ -39,7 +39,6 @@ export interface AppSettings {
   id: 'default';
   tags: string[];
   defaultAccount: Account;
-  readOnly?: boolean;
 }
 
 class RunwayDB extends Dexie {
@@ -63,8 +62,13 @@ export const db = new RunwayDB();
 
 export const DEFAULT_TAGS = ['Food', 'Transit', 'Coffee', 'Misc'];
 
-export async function requestPersistence() {
-  if (navigator.storage && navigator.storage.persist) {
-    await navigator.storage.persist();
+export async function requestPersistence(): Promise<boolean> {
+  try {
+    if (navigator.storage && navigator.storage.persist) {
+      return await navigator.storage.persist();
+    }
+  } catch {
+    // Ignore storage persistence errors in restricted / private browsing contexts
   }
+  return false;
 }
