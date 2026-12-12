@@ -10,6 +10,9 @@ import {
   Wallet,
   BarChart3,
   Settings,
+  Lock,
+  Unlock,
+  X,
 } from 'lucide-react';
 import {
   db,
@@ -25,6 +28,7 @@ import {
   deleteTransaction,
   refreshTodaySnapshot,
   restoreTransaction,
+  saveSettings,
   syncActualBalances,
   updateTransaction,
 } from './db/repository';
@@ -53,6 +57,7 @@ export default function App() {
         id: 'default',
         tags: DEFAULT_TAGS,
         defaultAccount: 'on_hand',
+        readOnly: false,
       }
     );
   });
@@ -77,6 +82,7 @@ export default function App() {
   );
   const [logOpen, setLogOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
+  const [inspectTx, setInspectTx] = useState<Transaction | null>(null);
   const [toastBanner, setToastBanner] = useState<{
     label: string;
     undo?: () => Promise<void>;
@@ -105,6 +111,8 @@ export default function App() {
   const [initBank, setInitBank] = useState('10000');
   const [endDate, setEndDate] = useState(getLocalDateString(14));
 
+  const isReadOnly = Boolean(appSettings?.readOnly);
+
   useEffect(() => {
     requestPersistence();
     const params = new URLSearchParams(window.location.search);
@@ -127,7 +135,18 @@ export default function App() {
     }, 5000);
   };
 
+  const toggleReadOnly = async () => {
+    if (!appSettings) return;
+    const next = !isReadOnly;
+    await saveSettings(appSettings.tags, appSettings.defaultAccount, next);
+    showToast(next ? 'Read-only lock enabled' : 'Editing unlocked');
+  };
+
   const openNewLog = (presetAccount?: Account) => {
+    if (isReadOnly) {
+      showToast('Read-only mode is on — unlock to log');
+      return;
+    }
     setEditingTx(null);
     setConfirmDelete(false);
     setTxType('spend');
@@ -140,7 +159,11 @@ export default function App() {
     setLogOpen(true);
   };
 
-  const openEditLog = (tx: Transaction) => {
+  const handleTransactionClick = (tx: Transaction) => {
+    if (isReadOnly) {
+      setInspectTx(tx);
+      return;
+    }
     setEditingTx(tx);
     setConfirmDelete(false);
     setTxType(tx.type === 'sync_adjustment' ? 'spend' : tx.type);
@@ -151,6 +174,16 @@ export default function App() {
     setTag(tx.tag ?? '');
     setIncomeAffectsBudget(Boolean(tx.affectsBudget));
     setLogOpen(true);
+  };
+
+  const openSyncModal = (onHand: number, bank: number) => {
+    if (isReadOnly) {
+      showToast('Read-only mode is on — unlock to sync');
+      return;
+    }
+    setSyncCash(String(onHand));
+    setSyncBank(String(bank));
+    setSyncOpen(true);
   };
 
   // 1. First-Run Cycle Setup Screen
@@ -267,6 +300,7 @@ export default function App() {
 
   const handleSaveLog = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) return;
     const num = Number(amount);
     if (!num || num <= 0) return;
 
@@ -308,7 +342,7 @@ export default function App() {
   };
 
   const handleDelete = async () => {
-    if (!editingTx) return;
+    if (!editingTx || isReadOnly) return;
     if (!confirmDelete) {
       setConfirmDelete(true);
       return;
@@ -324,6 +358,7 @@ export default function App() {
 
   const handleSync = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) return;
     await syncActualBalances(
       activeCycle,
       Number(syncCash) || 0,
@@ -341,43 +376,121 @@ export default function App() {
 
   return (
     <div className="min-h-[100dvh] w-full bg-slate-950 text-slate-100 flex flex-col">
-      <main className="flex-1 w-full max-w-6xl mx-auto p-5 md:p-8 pb-28 space-y-6">
-        {/* Top 3-Tab Switcher */}
-        <nav className="w-full max-w-md mx-auto grid grid-cols-3 gap-1 bg-slate-900 border border-slate-800 p-1 rounded-2xl">
-          <button
-            type="button"
-            onClick={() => setActiveTab('cockpit')}
-            className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
-              activeTab === 'cockpit'
-                ? 'bg-slate-800 text-white'
-                : 'text-slate-400'
-            }`}
-          >
-            <Wallet className="w-3.5 h-3.5" /> Cockpit
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('stats')}
-            className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
-              activeTab === 'stats'
-                ? 'bg-slate-800 text-white'
-                : 'text-slate-400'
-            }`}
-          >
-            <BarChart3 className="w-3.5 h-3.5" /> Stats
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('configs')}
-            className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
-              activeTab === 'configs'
-                ? 'bg-slate-800 text-white'
-                : 'text-slate-400'
-            }`}
-          >
-            <Settings className="w-3.5 h-3.5" /> Configs
-          </button>
-        </nav>
+      {/* Extra bottom padding on mobile so nothing ever scrolls behind the bottom bar */}
+      <main className="flex-1 w-full max-w-6xl mx-auto p-5 md:p-8 pb-36 md:pb-12 space-y-6">
+        {/* Top Bar: 3-Tab Switcher + Read-Only Lock + Desktop Action Buttons */}
+        <header className="flex flex-wrap items-center justify-between gap-3">
+          <nav className="flex-1 min-w-[240px] max-w-md grid grid-cols-3 gap-1 bg-slate-900 border border-slate-800 p-1 rounded-2xl">
+            <button
+              type="button"
+              onClick={() => setActiveTab('cockpit')}
+              className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+                activeTab === 'cockpit'
+                  ? 'bg-slate-800 text-white'
+                  : 'text-slate-400'
+              }`}
+            >
+              <Wallet className="w-3.5 h-3.5" /> Cockpit
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('stats')}
+              className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+                activeTab === 'stats'
+                  ? 'bg-slate-800 text-white'
+                  : 'text-slate-400'
+              }`}
+            >
+              <BarChart3 className="w-3.5 h-3.5" /> Stats
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('configs')}
+              className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+                activeTab === 'configs'
+                  ? 'bg-slate-800 text-white'
+                  : 'text-slate-400'
+              }`}
+            >
+              <Settings className="w-3.5 h-3.5" /> Configs
+            </button>
+          </nav>
+
+          <div className="flex items-center gap-2">
+            {/* Read-Only Lock Toggle */}
+            <button
+              type="button"
+              onClick={toggleReadOnly}
+              aria-pressed={isReadOnly}
+              title={
+                isReadOnly
+                  ? 'Read-only mode active (tap to unlock)'
+                  : 'Tap to lock logs against accidental edits'
+              }
+              className={`h-10 px-3.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition ${
+                isReadOnly
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {isReadOnly ? (
+                <>
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Read-Only</span>
+                </>
+              ) : (
+                <>
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Editable</span>
+                </>
+              )}
+            </button>
+
+            {/* Desktop-Only Top Actions (prevents bottom bar from covering anything on PC) */}
+            <div className="hidden md:flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => openSyncModal(balances.onHand, balances.bank)}
+                className={`h-10 px-3.5 rounded-xl bg-slate-900 border border-slate-800 text-xs font-semibold flex items-center gap-1.5 transition ${
+                  isReadOnly
+                    ? 'opacity-40 cursor-not-allowed text-slate-500'
+                    : 'text-slate-200 hover:border-slate-700'
+                }`}
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Sync
+              </button>
+              <button
+                type="button"
+                onClick={() => openNewLog()}
+                className={`h-10 px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
+                  isReadOnly
+                    ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                    : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                }`}
+              >
+                <Plus className="w-4 h-4" /> Log
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* Read-Only Status Banner */}
+        {isReadOnly && (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-4 py-2.5 flex items-center justify-between text-xs text-amber-200">
+            <span className="flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              Read-only mode is active. Logs cannot be added, edited, or
+              deleted.
+            </span>
+            <button
+              type="button"
+              onClick={toggleReadOnly}
+              className="font-semibold text-amber-300 underline ml-3 shrink-0"
+            >
+              Unlock
+            </button>
+          </div>
+        )}
 
         {activeTab === 'stats' ? (
           <StatsView
@@ -419,11 +532,8 @@ export default function App() {
 
               <section className="grid grid-cols-2 gap-3">
                 <button
-                  onClick={() => {
-                    setSyncCash(String(balances.onHand));
-                    setSyncBank(String(balances.bank));
-                    setSyncOpen(true);
-                  }}
+                  type="button"
+                  onClick={() => openSyncModal(balances.onHand, balances.bank)}
                   className="rounded-2xl bg-slate-900 border border-slate-800 p-4 md:p-5 text-left active:scale-[0.98] hover:border-slate-700 transition"
                 >
                   <p className="text-xs text-slate-400">ON-HAND CASH</p>
@@ -432,11 +542,8 @@ export default function App() {
                   </p>
                 </button>
                 <button
-                  onClick={() => {
-                    setSyncCash(String(balances.onHand));
-                    setSyncBank(String(balances.bank));
-                    setSyncOpen(true);
-                  }}
+                  type="button"
+                  onClick={() => openSyncModal(balances.onHand, balances.bank)}
                   className="rounded-2xl bg-slate-900 border border-slate-800 p-4 md:p-5 text-left active:scale-[0.98] hover:border-slate-700 transition"
                 >
                   <p className="text-xs text-slate-400">BANK ACCOUNT</p>
@@ -453,12 +560,13 @@ export default function App() {
                 <h2 className="text-xs uppercase tracking-wider text-slate-500">
                   Recent Activity
                 </h2>
-                <span className="text-[11px] text-slate-500">Tap to edit</span>
+                <span className="text-[11px] text-slate-500">
+                  {isReadOnly ? 'Tap to view' : 'Tap to edit'}
+                </span>
               </div>
               {txs.length === 0 ? (
                 <div className="rounded-2xl bg-slate-900/50 border border-slate-800/80 p-8 text-center text-xs text-slate-500">
-                  No transactions logged yet. Tap + Log below to record your
-                  first entry.
+                  No transactions logged yet.
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -466,7 +574,7 @@ export default function App() {
                     <button
                       key={tx.id}
                       type="button"
-                      onClick={() => openEditLog(tx)}
+                      onClick={() => handleTransactionClick(tx)}
                       className="w-full text-left flex items-center justify-between rounded-xl bg-slate-900/70 hover:bg-slate-900 border border-transparent hover:border-slate-800 px-4 py-3 text-sm transition active:scale-[0.99]"
                     >
                       <div className="min-w-0 pr-3">
@@ -504,7 +612,7 @@ export default function App() {
 
       {/* Toast / Undo Banner */}
       {toastBanner && (
-        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 w-[90%] max-w-sm bg-slate-800 border border-slate-700 rounded-xl px-4 py-3 flex items-center justify-between shadow-lg z-40">
+        <div className="fixed bottom-24 md:bottom-6 left-1/2 -translate-x-1/2 w-[90%] max-w-sm bg-slate-800 border border-slate-700 rounded-xl px-4 py-3 flex items-center justify-between shadow-lg z-40">
           <span className="text-sm">{toastBanner.label}</span>
           {toastBanner.undo && (
             <button
@@ -520,31 +628,103 @@ export default function App() {
         </div>
       )}
 
-      {/* Full-Width Thumb-Zone Bottom Bar */}
-      <footer className="fixed bottom-0 inset-x-0 bg-slate-950/90 backdrop-blur border-t border-slate-800 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
-        <div className="w-full max-w-md mx-auto flex gap-3">
+      {/* Mobile-Only Thumb-Zone Bottom Bar (hidden on md+ so PC buttons are never covered) */}
+      <footer className="md:hidden fixed bottom-0 inset-x-0 bg-slate-950/90 backdrop-blur border-t border-slate-800 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] pointer-events-none z-30">
+        <div className="w-full max-w-md mx-auto flex gap-3 pointer-events-auto">
           <button
-            onClick={() => {
-              setSyncCash(String(balances.onHand));
-              setSyncBank(String(balances.bank));
-              setSyncOpen(true);
-            }}
-            className="h-14 w-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-300 hover:border-slate-700 transition"
+            type="button"
+            onClick={() => openSyncModal(balances.onHand, balances.bank)}
+            className={`h-14 w-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center transition ${
+              isReadOnly ? 'opacity-40 text-slate-500' : 'text-slate-300'
+            }`}
             aria-label="Sync Accounts"
           >
             <RefreshCw className="w-5 h-5" />
           </button>
           <button
+            type="button"
             onClick={() => openNewLog()}
-            className="flex-1 h-14 rounded-2xl bg-emerald-500 text-slate-950 font-bold text-lg flex items-center justify-center gap-2 active:scale-[0.98] hover:bg-emerald-400 transition"
+            className={`flex-1 h-14 rounded-2xl font-bold text-lg flex items-center justify-center gap-2 transition ${
+              isReadOnly
+                ? 'bg-slate-800 text-slate-400'
+                : 'bg-emerald-500 text-slate-950 active:scale-[0.98]'
+            }`}
           >
-            <Plus className="w-6 h-6" /> Log
+            {isReadOnly ? (
+              <>
+                <Lock className="w-5 h-5" /> Read-Only
+              </>
+            ) : (
+              <>
+                <Plus className="w-6 h-6" /> Log
+              </>
+            )}
           </button>
         </div>
       </footer>
 
+      {/* Read-Only Entry Detail Modal */}
+      {inspectTx && (
+        <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-5 z-50">
+          <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs uppercase tracking-wider text-amber-300 flex items-center gap-1.5 font-semibold">
+                <Lock className="w-3.5 h-3.5" /> Entry Details (Read-Only)
+              </span>
+              <button
+                type="button"
+                onClick={() => setInspectTx(null)}
+                className="text-slate-400 hover:text-white"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-2 text-sm">
+              <p className="text-2xl font-bold tabular-nums">
+                {inspectTx.type === 'spend' ? '-' : '+'}฿
+                {Math.abs(inspectTx.amount).toLocaleString()}
+              </p>
+              <p className="text-slate-300">
+                <span className="text-slate-500">Type:</span>{' '}
+                <span className="capitalize">
+                  {inspectTx.type.replace('_', ' ')}
+                </span>
+              </p>
+              <p className="text-slate-300">
+                <span className="text-slate-500">Account:</span>{' '}
+                {inspectTx.account === 'on_hand'
+                  ? 'On-Hand Cash'
+                  : 'Bank Account'}
+              </p>
+              <p className="text-slate-300">
+                <span className="text-slate-500">Date:</span>{' '}
+                {inspectTx.effectiveDate}
+              </p>
+              {inspectTx.tag && (
+                <p className="text-slate-300">
+                  <span className="text-slate-500">Tag:</span> {inspectTx.tag}
+                </p>
+              )}
+              {inspectTx.note && (
+                <p className="text-slate-300">
+                  <span className="text-slate-500">Note:</span> {inspectTx.note}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setInspectTx(null)}
+              className="w-full h-11 rounded-xl bg-slate-800 font-semibold text-sm"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Quick-Log & Edit Bottom Sheet / Modal */}
-      {logOpen && (
+      {logOpen && !isReadOnly && (
         <div className="fixed inset-0 bg-black/60 flex items-end md:items-center justify-center z-50">
           <form
             onSubmit={handleSaveLog}
@@ -734,7 +914,7 @@ export default function App() {
       )}
 
       {/* Two-Account Balance Sync Modal */}
-      {syncOpen && (
+      {syncOpen && !isReadOnly && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-5 z-50">
           <form
             onSubmit={handleSync}

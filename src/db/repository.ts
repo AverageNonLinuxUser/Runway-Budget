@@ -174,12 +174,14 @@ export async function startNewCycle(
 
 export async function saveSettings(
   tags: string[],
-  defaultAccount: Account
+  defaultAccount: Account,
+  readOnly = false
 ): Promise<void> {
   const settings: AppSettings = {
     id: 'default',
     tags: tags.length > 0 ? tags : DEFAULT_TAGS,
     defaultAccount,
+    readOnly,
   };
   await db.settings.put(settings);
 }

@@ -39,6 +39,7 @@ export interface AppSettings {
   id: 'default';
   tags: string[];
   defaultAccount: Account;
+  readOnly?: boolean;
 }
 
 class RunwayDB extends Dexie {
