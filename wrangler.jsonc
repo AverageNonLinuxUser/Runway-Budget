@@ -1,0 +1,15 @@
+{
+  "name": "runway-budget",
+  "compatibility_date": "2026-12-08",
+  "previews": {},
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application"
+  }
+}
