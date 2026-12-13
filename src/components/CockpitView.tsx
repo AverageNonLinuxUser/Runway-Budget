@@ -1,9 +1,16 @@
 import { useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Pencil } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Pencil,
+  Sparkles,
+} from 'lucide-react';
 import { type BudgetCycle, type Transaction } from '../db/schema';
 import {
   computeBalances,
   daysBetweenInclusive,
+  deriveSyncDiscrepancyGroups,
   offsetIsoDate,
   roundCurrency,
 } from '../logic/allowance';
@@ -18,6 +25,13 @@ interface CockpitViewProps {
   today: string;
   onOpenSync: () => void;
   onEditTransaction: (tx: Transaction) => void;
+  onAttributeSyncGroup: (syncGroupId: string) => void;
+  onResolveSyncGroup: (syncGroupId: string) => void;
+}
+
+function formatSignedBaht(amount: number): string {
+  const sign = amount < 0 ? '-' : '+';
+  return `${sign}฿${Math.abs(amount).toLocaleString()}`;
 }
 
 export function CockpitView({
@@ -28,6 +42,8 @@ export function CockpitView({
   today,
   onOpenSync,
   onEditTransaction,
+  onAttributeSyncGroup,
+  onResolveSyncGroup,
 }: CockpitViewProps) {
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const lastTapRef = useRef<{ id: string; time: number } | null>(null);
@@ -97,6 +113,9 @@ export function CockpitView({
 
   const visibleTransactions = transactions.slice(0, visibleCount);
   const remainingCount = transactions.length - visibleTransactions.length;
+  const pendingSyncGroups = deriveSyncDiscrepancyGroups(transactions).filter(
+    (g) => !g.resolved
+  );
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-start">
@@ -151,9 +170,75 @@ export function CockpitView({
         </section>
       </div>
 
-      {/* Right Column: Recent Activity */}
-      <section>
-        <div className="flex items-center justify-between mb-2">
+      {/* Right Column: Unattributed Discrepancies + Recent Activity */}
+      <section className="space-y-4">
+        {pendingSyncGroups.length > 0 && (
+          <div className="space-y-2.5">
+            <h2 className="text-xs uppercase tracking-wider text-amber-300/90 font-semibold">
+              Unattributed Sync Discrepancies ({pendingSyncGroups.length})
+            </h2>
+            {pendingSyncGroups.map((g) => (
+              <div
+                key={g.syncGroupId}
+                className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-4 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-amber-200">
+                      Balance Sync • {formatDateBadge(g.effectiveDate)}
+                    </p>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      {g.netBudgetDeduction > 0
+                        ? `Net -฿${g.netBudgetDeduction.toLocaleString()} deducted from budget`
+                        : 'No net budget deduction'}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap justify-end gap-1.5 text-xs font-semibold tabular-nums">
+                    {g.cashDiff !== 0 && (
+                      <span
+                        className={`px-2 py-0.5 rounded-lg bg-slate-950/70 ${
+                          g.cashDiff < 0 ? 'text-rose-300' : 'text-emerald-300'
+                        }`}
+                      >
+                        Cash {formatSignedBaht(g.cashDiff)}
+                      </span>
+                    )}
+                    {g.bankDiff !== 0 && (
+                      <span
+                        className={`px-2 py-0.5 rounded-lg bg-slate-950/70 ${
+                          g.bankDiff < 0 ? 'text-rose-300' : 'text-emerald-300'
+                        }`}
+                      >
+                        Bank {formatSignedBaht(g.bankDiff)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onAttributeSyncGroup(g.syncGroupId)}
+                    className="flex-1 py-2 px-3 rounded-xl bg-amber-400 text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Attribute
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onResolveSyncGroup(g.syncGroupId)}
+                    className="py-2 px-3 rounded-xl bg-slate-900/80 border border-slate-700/80 text-slate-300 hover:text-white text-xs font-semibold flex items-center gap-1 transition"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Keep Remainder
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div>
+          <div className="flex items-center justify-between mb-2">
           <h2 className="text-xs uppercase tracking-wider text-slate-500">
             Recent Activity
             {transactions.length > PAGE_SIZE
@@ -259,6 +344,7 @@ export function CockpitView({
             )}
           </div>
         )}
+        </div>
       </section>
     </div>
   );

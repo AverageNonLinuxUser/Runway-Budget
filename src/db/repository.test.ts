@@ -3,11 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { db, DEFAULT_TAGS } from './schema';
 import {
   addTransaction,
+  attributeSyncDiscrepancy,
   clearCycleTransactions,
+  deleteSyncGroup,
   deleteTransaction,
   exportBackupJSON,
   factoryResetAllData,
   importBackupJSON,
+  resolveSyncDiscrepancy,
   restoreTransaction,
   saveSettings,
   startNewCycle,
@@ -15,7 +18,10 @@ import {
   updateCycleConfig,
   updateTransaction,
 } from './repository';
-import { computeBalances } from '../logic/allowance';
+import {
+  computeBalances,
+  deriveSyncDiscrepancyGroups,
+} from '../logic/allowance';
 
 describe('repository integration', () => {
   beforeEach(async () => {
@@ -141,7 +147,7 @@ describe('repository integration', () => {
 
   it('clamps day-one balance syncs to cycle.startDate and updates morning lock immediately, while using yesterday on later days', async () => {
     const cycle = await seedActiveCycle(); // startDate is 2026-12-05 (today)
-    await syncActualBalances(cycle, 300, 5200, true); // -200 cash (deducted), +200 bank
+    await syncActualBalances(cycle, 200, 5100, true); // -300 cash + +100 bank -> Option A net -200 deducted
 
     const dayOneTxs = await db.transactions
       .where('cycleId')
@@ -151,8 +157,8 @@ describe('repository integration', () => {
     expect(dayOneTxs.every((t) => t.effectiveDate === '2026-12-05')).toBe(true);
 
     const balances = computeBalances(cycle, dayOneTxs);
-    expect(balances.onHand).toBe(300);
-    expect(balances.bank).toBe(5200);
+    expect(balances.onHand).toBe(200);
+    expect(balances.bank).toBe(5100);
     expect(balances.remainingBudget).toBe(2800);
 
     // Day-one sync immediately updates today's locked allowance: 2800 / 10 days = 280
@@ -162,7 +168,7 @@ describe('repository integration', () => {
 
     // Advance clock to Day 2 (2026-12-06): sync should now stamp yesterday (2026-12-05)
     vi.setSystemTime(new Date(2026, 11, 6, 10, 0, 0));
-    await syncActualBalances(cycle, 250, 5200, true); // another -50 cash
+    await syncActualBalances(cycle, 150, 5100, true); // another -50 cash
     const allTxs = await db.transactions
       .where('cycleId')
       .equals(cycle.id)
@@ -402,5 +408,133 @@ describe('repository integration', () => {
       .first())!;
     expect(reimported.startDate).toBe('2026-12-03');
     expect(reimported.endDate).toBe('2026-12-03');
+  });
+
+  it('attributes compound transfer + spend discrepancies in any order with zero live-balance drift', async () => {
+    const cycle = await seedActiveCycle(); // onHand: 500, bank: 5000, budget: 3000
+    // Real scenario: forgot 500 Bank->Cash transfer, 500 Bank QR spend, and 200 Cash spend -> Cash=800 (+300), Bank=4000 (-1000)
+    const groupId = await syncActualBalances(cycle, 800, 4000, true);
+    expect(groupId).toBeTruthy();
+
+    // Enter Cash spend FIRST (even before entering the transfer that funded it!)
+    const step1 = await attributeSyncDiscrepancy(cycle, groupId!, {
+      type: 'spend',
+      amount: 200,
+      account: 'on_hand',
+      affectsBudget: true,
+      tag: 'Coffee',
+      effectiveDate: '2026-12-05',
+    });
+    let txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
+    let bal = computeBalances(cycle, txs);
+    expect(bal.onHand).toBe(800);
+    expect(bal.bank).toBe(4000);
+    expect(bal.remainingBudget).toBe(2300); // -700 total
+
+    // Enter Bank -> Cash transfer SECOND
+    await attributeSyncDiscrepancy(cycle, groupId!, {
+      type: 'transfer',
+      amount: 500,
+      account: 'bank',
+      toAccount: 'on_hand',
+      affectsBudget: false,
+      effectiveDate: '2026-12-05',
+    });
+    txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
+    bal = computeBalances(cycle, txs);
+    expect(bal.onHand).toBe(800);
+    expect(bal.bank).toBe(4000);
+    expect(bal.remainingBudget).toBe(2300);
+    const midGroups = deriveSyncDiscrepancyGroups(txs);
+    expect(midGroups).toHaveLength(1);
+    expect(midGroups[0].cashDiff).toBe(0);
+    expect(midGroups[0].bankDiff).toBe(-500);
+
+    // Enter Bank spend THIRD -> discrepancy reaches 0 and sync_adjustment rows auto-clean
+    await attributeSyncDiscrepancy(cycle, groupId!, {
+      type: 'spend',
+      amount: 500,
+      account: 'bank',
+      affectsBudget: true,
+      tag: 'Food',
+      effectiveDate: '2026-12-05',
+    });
+    txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
+    bal = computeBalances(cycle, txs);
+    expect(bal.onHand).toBe(800);
+    expect(bal.bank).toBe(4000);
+    expect(bal.remainingBudget).toBe(2300);
+    expect(deriveSyncDiscrepancyGroups(txs)).toHaveLength(0);
+
+    // Normal spending coexists cleanly after attribution
+    await addTransaction(cycle, {
+      type: 'spend',
+      amount: 100,
+      account: 'on_hand',
+      affectsBudget: true,
+      effectiveDate: '2026-12-05',
+    });
+    txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
+    bal = computeBalances(cycle, txs);
+    expect(bal.onHand).toBe(700);
+    expect(bal.remainingBudget).toBe(2200);
+
+    // Reversible delete + undo on an attributed transaction folds back into syncGroupId without changing live balances
+    const deletedCoffee = await deleteTransaction(cycle, step1.txId);
+    txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
+    bal = computeBalances(cycle, txs);
+    expect(bal.onHand).toBe(700); // still 700!
+    expect(bal.bank).toBe(4000);
+    const reopened = deriveSyncDiscrepancyGroups(txs);
+    expect(reopened).toHaveLength(1);
+    expect(reopened[0].cashDiff).toBe(-200);
+    expect(reopened[0].resolved).toBe(false);
+
+    // Undo delete via restoreTransaction re-closes the sync group with zero live balance drift
+    await restoreTransaction(cycle, deletedCoffee!);
+    txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
+    bal = computeBalances(cycle, txs);
+    expect(bal.onHand).toBe(700);
+    expect(deriveSyncDiscrepancyGroups(txs)).toHaveLength(0);
+  });
+
+  it('handles non-budget external income attribution, resolveSyncDiscrepancy, deleteSyncGroup, and backup round-trips', async () => {
+    const cycle = await seedActiveCycle(); // onHand: 500, bank: 5000, budget: 3000
+    const groupId = (await syncActualBalances(cycle, 800, 4000, true))!;
+
+    // Attributing +300 Cash as external non-budget income reveals the full -1000 Bank drop was budget spend
+    const incAttr = await attributeSyncDiscrepancy(cycle, groupId, {
+      type: 'income',
+      amount: 300,
+      account: 'on_hand',
+      affectsBudget: false,
+      note: 'Loan repayment',
+      effectiveDate: '2026-12-05',
+    });
+    let txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
+    expect(computeBalances(cycle, txs).remainingBudget).toBe(2000); // 3000 - 1000
+
+    // Undo attribution restores -700 net deduction
+    await incAttr.undo();
+    txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
+    expect(computeBalances(cycle, txs).remainingBudget).toBe(2300);
+
+    // Dismissing remainder marks group resolved, and undo unresolves it
+    const undoResolve = await resolveSyncDiscrepancy(cycle, groupId, true);
+    txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
+    expect(deriveSyncDiscrepancyGroups(txs)[0].resolved).toBe(true);
+
+    // Backup round-trip preserves syncGroupId and syncResolved
+    const json = await exportBackupJSON();
+    await factoryResetAllData();
+    await importBackupJSON(json);
+    txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
+    expect(deriveSyncDiscrepancyGroups(txs)[0].resolved).toBe(true);
+
+    // Re-resolve undo / deleteSyncGroup cleanup
+    await undoResolve();
+    await deleteSyncGroup(cycle, groupId);
+    txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
+    expect(deriveSyncDiscrepancyGroups(txs)).toHaveLength(0);
   });
 });

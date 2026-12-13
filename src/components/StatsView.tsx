@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { type BudgetCycle, type Transaction } from '../db/schema';
 import {
+  computeSyncBudgetDeduction,
   daysBetweenInclusive,
   getLocalDateString,
   offsetIsoDate,
@@ -53,14 +54,7 @@ export function StatsView({
     const spendTxs = transactions.filter(
       (t) => t.type === 'spend' && t.affectsBudget !== false
     );
-    const budgetSyncDeductions = roundCurrency(
-      transactions
-        .filter(
-          (t) =>
-            t.type === 'sync_adjustment' && t.affectsBudget && t.amount < 0
-        )
-        .reduce((sum, t) => sum + Math.abs(t.amount), 0)
-    );
+    const budgetSyncDeductions = computeSyncBudgetDeduction(transactions);
 
     const loggedSpent = roundCurrency(
       spendTxs.reduce((sum, t) => sum + t.amount, 0)

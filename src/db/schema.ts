@@ -26,6 +26,22 @@ export interface Transaction {
   note?: string;
   effectiveDate: string;   // YYYY-MM-DD
   createdAt: number;
+  syncGroupId?: string;               // Shared UUID pairing Cash & Bank sync_adjustment rows from one sync
+  syncResolved?: boolean;             // True when remaining unattributed discrepancy is marked resolved
+  attributedFromSyncGroupId?: string; // Links an attributed spend/transfer/income back to its syncGroupId
+}
+
+export interface SyncDiscrepancyGroup {
+  syncGroupId: string;
+  cycleId: string;
+  effectiveDate: string;
+  createdAt: number;
+  cashDiff: number;
+  bankDiff: number;
+  netDiff: number;
+  netBudgetDeduction: number;
+  deductMissingFromBudget: boolean;
+  resolved: boolean;
 }
 
 export interface DailySnapshot {
@@ -52,6 +68,13 @@ class RunwayDB extends Dexie {
     this.version(2).stores({
       cycles: 'id, status',
       transactions: 'id, cycleId, effectiveDate, createdAt',
+      dailySnapshots: 'date, cycleId',
+      settings: 'id',
+    });
+    this.version(3).stores({
+      cycles: 'id, status',
+      transactions:
+        'id, cycleId, effectiveDate, createdAt, syncGroupId, attributedFromSyncGroupId',
       dailySnapshots: 'date, cycleId',
       settings: 'id',
     });

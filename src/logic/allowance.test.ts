@@ -3,8 +3,11 @@ import { type BudgetCycle, type Transaction } from '../db/schema';
 import {
   calculateMorningLock,
   computeBalances,
+  computeSyncBudgetDeduction,
   daysBetweenInclusive,
+  deriveSyncDiscrepancyGroups,
   getLocalDateString,
+  getTransactionAccountDeltas,
   isValidIsoDate,
   offsetIsoDate,
   roundCurrency,
@@ -245,6 +248,92 @@ describe('allowance logic', () => {
         '2026-12-05'
       );
       expect(lock.lockedAllowance).toBe(300);
+    });
+
+    it('applies Option A net-missing budget rule per syncGroupId without cross-canceling distinct sync events', () => {
+      const cycle = makeCycle({
+        totalBudget: 3000,
+        initialOnHand: 500,
+        initialBank: 5000,
+      });
+
+      // Group 1: Bank -1000, Cash +300 -> Net -700 deducted from budget
+      const group1Txs: Transaction[] = [
+        makeTx({
+          id: 'g1-bank',
+          type: 'sync_adjustment',
+          account: 'bank',
+          amount: -1000,
+          affectsBudget: true,
+          syncGroupId: 'group-1',
+          effectiveDate: '2026-12-02',
+          createdAt: 1000,
+        }),
+        makeTx({
+          id: 'g1-cash',
+          type: 'sync_adjustment',
+          account: 'on_hand',
+          amount: 300,
+          affectsBudget: true,
+          syncGroupId: 'group-1',
+          effectiveDate: '2026-12-02',
+          createdAt: 1001,
+        }),
+      ];
+      const res1 = computeBalances(cycle, group1Txs);
+      expect(res1.bank).toBe(4000);
+      expect(res1.onHand).toBe(800);
+      expect(res1.remainingBudget).toBe(2300); // 3000 - 700 net missing
+      expect(computeSyncBudgetDeduction(group1Txs)).toBe(700);
+
+      // Group 2 on a different day with a net surplus (+400 cash, -100 bank -> net +300)
+      // Must add 0 to budget AND must NOT cancel Group 1's -700 deduction
+      const twoGroupTxs: Transaction[] = [
+        ...group1Txs,
+        makeTx({
+          id: 'g2-cash',
+          type: 'sync_adjustment',
+          account: 'on_hand',
+          amount: 400,
+          affectsBudget: true,
+          syncGroupId: 'group-2',
+          syncResolved: true,
+          effectiveDate: '2026-12-04',
+          createdAt: 2000,
+        }),
+        makeTx({
+          id: 'g2-bank',
+          type: 'sync_adjustment',
+          account: 'bank',
+          amount: -100,
+          affectsBudget: true,
+          syncGroupId: 'group-2',
+          syncResolved: true,
+          effectiveDate: '2026-12-04',
+          createdAt: 2001,
+        }),
+      ];
+      const res2 = computeBalances(cycle, twoGroupTxs);
+      expect(res2.remainingBudget).toBe(2300);
+      expect(computeSyncBudgetDeduction(twoGroupTxs)).toBe(700);
+
+      const groups = deriveSyncDiscrepancyGroups(twoGroupTxs);
+      expect(groups).toHaveLength(2);
+      expect(groups[0].syncGroupId).toBe('group-2');
+      expect(groups[0].resolved).toBe(true);
+      expect(groups[0].netBudgetDeduction).toBe(0);
+      expect(groups[1].syncGroupId).toBe('group-1');
+      expect(groups[1].resolved).toBe(false);
+      expect(groups[1].netBudgetDeduction).toBe(700);
+
+      expect(
+        getTransactionAccountDeltas({
+          type: 'transfer',
+          account: 'bank',
+          toAccount: 'on_hand',
+          amount: 500,
+        })
+      ).toEqual({ cashDelta: 500, bankDelta: -500 });
     });
   });
 
