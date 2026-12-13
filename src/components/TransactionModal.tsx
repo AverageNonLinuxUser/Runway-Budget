@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowRightLeft,
   Calendar,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import {
@@ -20,6 +21,7 @@ import {
 } from '../db/repository';
 import {
   computeBalances,
+  deriveSyncDiscrepancyGroups,
   offsetIsoDate,
   roundCurrency,
 } from '../logic/allowance';
@@ -33,6 +35,7 @@ interface TransactionModalProps {
   presetAccount?: Account;
   onClose: () => void;
   onNotify: (label: string, undo?: () => Promise<void>) => void;
+  onAttributeSyncGroup?: (syncGroupId: string) => void;
 }
 
 export function TransactionModal({
@@ -44,6 +47,7 @@ export function TransactionModal({
   presetAccount,
   onClose,
   onNotify,
+  onAttributeSyncGroup,
 }: TransactionModalProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -123,11 +127,19 @@ export function TransactionModal({
     if (editingTx && editingTx.type === 'sync_adjustment') {
       try {
         const previousCopy = { ...editingTx };
+        const linkedGroup = editingTx.syncGroupId
+          ? deriveSyncDiscrepancyGroups(transactions).find(
+              (g) => g.syncGroupId === editingTx.syncGroupId
+            )
+          : undefined;
+        const canAffectBudget = linkedGroup
+          ? linkedGroup.netDiff < 0
+          : editingTx.amount < 0;
         await updateTransaction(cycle, editingTx.id, {
           type: 'sync_adjustment',
           amount: editingTx.amount,
           account: editingTx.account,
-          affectsBudget: editingTx.amount < 0 ? incomeAffectsBudget : false,
+          affectsBudget: canAffectBudget ? incomeAffectsBudget : false,
           tag: editingTx.tag,
           note: note.trim() || undefined,
           effectiveDate: editingTx.effectiveDate,
@@ -149,6 +161,7 @@ export function TransactionModal({
     }
 
     if (
+      !editingTx?.attributedFromSyncGroupId &&
       (txType === 'spend' || txType === 'transfer') &&
       num > availableForSelectedAccount
     ) {
@@ -258,7 +271,7 @@ export function TransactionModal({
         </div>
 
         {editingTx?.type === 'sync_adjustment' ? (
-          <div className="rounded-xl bg-slate-950 border border-slate-800 p-4 space-y-2">
+          <div className="rounded-xl bg-slate-950 border border-slate-800 p-4 space-y-2.5">
             <p className="text-xs uppercase tracking-wider text-slate-400">
               Balance Sync Adjustment (
               {editingTx.account === 'on_hand' ? 'On-Hand Cash' : 'Bank'})
@@ -271,17 +284,47 @@ export function TransactionModal({
               {editingTx.amount < 0 ? '-' : '+'}฿
               {Math.abs(editingTx.amount).toLocaleString()}
             </p>
-            {editingTx.amount < 0 && (
-              <label className="flex items-center gap-2.5 text-xs text-slate-300 pt-1">
-                <input
-                  type="checkbox"
-                  checked={incomeAffectsBudget}
-                  onChange={(e) => setIncomeAffectsBudget(e.target.checked)}
-                  className="accent-emerald-500 w-4 h-4"
-                />
-                Deduct missing funds from spending budget
-              </label>
-            )}
+            {(() => {
+              const linkedGroup = editingTx.syncGroupId
+                ? deriveSyncDiscrepancyGroups(transactions).find(
+                    (g) => g.syncGroupId === editingTx.syncGroupId
+                  )
+                : undefined;
+              const showBudgetToggle = linkedGroup
+                ? linkedGroup.netDiff < 0
+                : editingTx.amount < 0;
+              return (
+                <>
+                  {showBudgetToggle && (
+                    <label className="flex items-center gap-2.5 text-xs text-slate-300 pt-1">
+                      <input
+                        type="checkbox"
+                        checked={incomeAffectsBudget}
+                        onChange={(e) =>
+                          setIncomeAffectsBudget(e.target.checked)
+                        }
+                        className="accent-emerald-500 w-4 h-4"
+                      />
+                      Deduct net missing funds from spending budget
+                    </label>
+                  )}
+                  {editingTx.syncGroupId && onAttributeSyncGroup && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const gid = editingTx.syncGroupId!;
+                        onClose();
+                        onAttributeSyncGroup(gid);
+                      }}
+                      className="w-full py-2 px-3 rounded-xl bg-amber-400/15 border border-amber-400/35 text-amber-200 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-amber-400/25 transition"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      Attribute This Discrepancy
+                    </button>
+                  )}
+                </>
+              );
+            })()}
           </div>
         ) : (
           <>

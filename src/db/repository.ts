@@ -12,6 +12,7 @@ import {
   calculateMorningLock,
   computeBalances,
   getLocalDateString,
+  getTransactionAccountDeltas,
   isValidIsoDate,
   roundCurrency,
 } from '../logic/allowance';
@@ -140,6 +141,94 @@ export async function addTransaction(
   });
 }
 
+async function applySyncGroupDelta(
+  cycleId: string,
+  syncGroupId: string,
+  cashDeltaToAdd: number,
+  bankDeltaToAdd: number,
+  reopenIfRemaining: boolean,
+  fallbackMeta: {
+    effectiveDate: string;
+    createdAt: number;
+    affectsBudget: boolean;
+  }
+) {
+  const allGroupRows = await db.transactions
+    .where('syncGroupId')
+    .equals(syncGroupId)
+    .toArray();
+  const groupRows = allGroupRows.filter(
+    (r) => r.cycleId === cycleId && r.type === 'sync_adjustment'
+  );
+
+  const oldCashRow = groupRows.find((r) => r.account === 'on_hand');
+  const oldBankRow = groupRows.find((r) => r.account === 'bank');
+
+  const effectiveDate =
+    groupRows[0]?.effectiveDate ?? fallbackMeta.effectiveDate;
+  const createdAt = groupRows[0]?.createdAt ?? fallbackMeta.createdAt;
+  const affectsBudget =
+    groupRows.length > 0
+      ? groupRows.some((r) => Boolean(r.affectsBudget))
+      : fallbackMeta.affectsBudget;
+  const syncResolved = reopenIfRemaining
+    ? false
+    : groupRows.length > 0
+      ? groupRows.every((r) => Boolean(r.syncResolved))
+      : false;
+
+  const newCash = roundCurrency((oldCashRow?.amount ?? 0) + cashDeltaToAdd);
+  const newBank = roundCurrency((oldBankRow?.amount ?? 0) + bankDeltaToAdd);
+
+  if (newCash === 0) {
+    if (oldCashRow) await db.transactions.delete(oldCashRow.id);
+  } else if (oldCashRow) {
+    await db.transactions.update(oldCashRow.id, {
+      amount: newCash,
+      affectsBudget,
+      syncResolved,
+    });
+  } else {
+    await db.transactions.add({
+      id: crypto.randomUUID(),
+      cycleId,
+      type: 'sync_adjustment',
+      amount: newCash,
+      account: 'on_hand',
+      affectsBudget,
+      tag: 'Balance Sync',
+      effectiveDate,
+      createdAt,
+      syncGroupId,
+      syncResolved,
+    });
+  }
+
+  if (newBank === 0) {
+    if (oldBankRow) await db.transactions.delete(oldBankRow.id);
+  } else if (oldBankRow) {
+    await db.transactions.update(oldBankRow.id, {
+      amount: newBank,
+      affectsBudget,
+      syncResolved,
+    });
+  } else {
+    await db.transactions.add({
+      id: crypto.randomUUID(),
+      cycleId,
+      type: 'sync_adjustment',
+      amount: newBank,
+      account: 'bank',
+      affectsBudget,
+      tag: 'Balance Sync',
+      effectiveDate,
+      createdAt,
+      syncGroupId,
+      syncResolved,
+    });
+  }
+}
+
 export async function updateTransaction(
   cycle: BudgetCycle,
   txId: string,
@@ -149,11 +238,67 @@ export async function updateTransaction(
     const existing = await db.transactions.get(txId);
     if (!existing) return;
 
+    const normalizedAmount = roundCurrency(updates.amount);
+
+    // 1. Grouped sync_adjustment update: keep affectsBudget synchronized across the pair
+    if (existing.type === 'sync_adjustment' && existing.syncGroupId) {
+      await db.transactions.update(txId, {
+        ...updates,
+        amount: normalizedAmount,
+      });
+      const siblings = await db.transactions
+        .where('syncGroupId')
+        .equals(existing.syncGroupId)
+        .toArray();
+      for (const row of siblings) {
+        if (row.cycleId === cycle.id && row.type === 'sync_adjustment') {
+          await db.transactions.update(row.id, {
+            affectsBudget: Boolean(updates.affectsBudget),
+          });
+        }
+      }
+      await refreshTodaySnapshot(cycle);
+      return;
+    }
+
+    // 2. Updating a transaction attributed from a sync group: adjust sync group inversely so live balances stay locked
+    if (existing.attributedFromSyncGroupId) {
+      const oldDeltas = getTransactionAccountDeltas(existing);
+      const newDeltas = getTransactionAccountDeltas({
+        type: updates.type,
+        amount: normalizedAmount,
+        account: updates.account,
+        toAccount: updates.toAccount,
+      });
+
+      await db.transactions.update(txId, {
+        ...updates,
+        amount: normalizedAmount,
+        attributedFromSyncGroupId: existing.attributedFromSyncGroupId,
+      });
+
+      await applySyncGroupDelta(
+        cycle.id,
+        existing.attributedFromSyncGroupId,
+        roundCurrency(oldDeltas.cashDelta - newDeltas.cashDelta),
+        roundCurrency(oldDeltas.bankDelta - newDeltas.bankDelta),
+        false,
+        {
+          effectiveDate: existing.effectiveDate,
+          createdAt: existing.createdAt,
+          affectsBudget: true,
+        }
+      );
+
+      await refreshTodaySnapshot(cycle);
+      return;
+    }
+
+    // 3. Standard transaction update
     const existingTxs = await db.transactions
       .where('cycleId')
       .equals(cycle.id)
       .toArray();
-    const normalizedAmount = roundCurrency(updates.amount);
     assertSufficientBalance(
       cycle,
       existingTxs,
@@ -198,6 +343,25 @@ export async function deleteTransaction(
     if (!tx) return undefined;
 
     await db.transactions.delete(txId);
+
+    if (tx.attributedFromSyncGroupId) {
+      const deltas = getTransactionAccountDeltas(tx);
+      await applySyncGroupDelta(
+        cycle.id,
+        tx.attributedFromSyncGroupId,
+        deltas.cashDelta,
+        deltas.bankDelta,
+        true,
+        {
+          effectiveDate: tx.effectiveDate,
+          createdAt: tx.createdAt,
+          affectsBudget: true,
+        }
+      );
+      await refreshTodaySnapshot(cycle);
+      return tx;
+    }
+
     const today = getLocalDateString();
     if (affectsMorningLock(tx, today)) {
       await refreshTodaySnapshot(cycle);
@@ -212,15 +376,56 @@ export async function restoreTransaction(
 ) {
   await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
     const existing = await db.transactions.get(tx.id);
-    const existingTxs = await db.transactions
-      .where('cycleId')
-      .equals(cycle.id)
-      .toArray();
     const normalizedAmount = roundCurrency(tx.amount);
     const normalizedTx: Transaction = {
       ...tx,
       amount: normalizedAmount,
     };
+
+    if (normalizedTx.type === 'sync_adjustment' && normalizedTx.syncGroupId) {
+      await db.transactions.put(normalizedTx);
+      const siblings = await db.transactions
+        .where('syncGroupId')
+        .equals(normalizedTx.syncGroupId)
+        .toArray();
+      for (const row of siblings) {
+        if (row.cycleId === cycle.id && row.type === 'sync_adjustment') {
+          await db.transactions.update(row.id, {
+            affectsBudget: Boolean(normalizedTx.affectsBudget),
+          });
+        }
+      }
+      await refreshTodaySnapshot(cycle);
+      return;
+    }
+
+    if (normalizedTx.attributedFromSyncGroupId) {
+      const existingDeltas = existing
+        ? getTransactionAccountDeltas(existing)
+        : { cashDelta: 0, bankDelta: 0 };
+      const restoredDeltas = getTransactionAccountDeltas(normalizedTx);
+
+      await db.transactions.put(normalizedTx);
+      await applySyncGroupDelta(
+        cycle.id,
+        normalizedTx.attributedFromSyncGroupId,
+        roundCurrency(existingDeltas.cashDelta - restoredDeltas.cashDelta),
+        roundCurrency(existingDeltas.bankDelta - restoredDeltas.bankDelta),
+        false,
+        {
+          effectiveDate: normalizedTx.effectiveDate,
+          createdAt: normalizedTx.createdAt,
+          affectsBudget: true,
+        }
+      );
+      await refreshTodaySnapshot(cycle);
+      return;
+    }
+
+    const existingTxs = await db.transactions
+      .where('cycleId')
+      .equals(cycle.id)
+      .toArray();
 
     assertSufficientBalance(
       cycle,
@@ -255,8 +460,8 @@ export async function syncActualBalances(
   actualOnHand: number,
   actualBank: number,
   deductMissingFromBudget: boolean
-) {
-  await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
+): Promise<string | null> {
+  return db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
     const safeOnHand = Math.max(0, roundCurrency(actualOnHand));
     const safeBank = Math.max(0, roundCurrency(actualBank));
 
@@ -272,6 +477,13 @@ export async function syncActualBalances(
     const diffOnHand = roundCurrency(safeOnHand - current.onHand);
     const diffBank = roundCurrency(safeBank - current.bank);
 
+    if (diffOnHand === 0 && diffBank === 0) {
+      return null;
+    }
+
+    const syncGroupId = crypto.randomUUID();
+    const createdAt = Date.now();
+
     if (diffOnHand !== 0) {
       await db.transactions.add({
         id: crypto.randomUUID(),
@@ -279,10 +491,12 @@ export async function syncActualBalances(
         type: 'sync_adjustment',
         amount: diffOnHand,
         account: 'on_hand',
-        affectsBudget: deductMissingFromBudget && diffOnHand < 0,
+        affectsBudget: deductMissingFromBudget,
         tag: 'Balance Sync',
         effectiveDate,
-        createdAt: Date.now(),
+        createdAt,
+        syncGroupId,
+        syncResolved: false,
       });
     }
 
@@ -293,15 +507,161 @@ export async function syncActualBalances(
         type: 'sync_adjustment',
         amount: diffBank,
         account: 'bank',
-        affectsBudget: deductMissingFromBudget && diffBank < 0,
+        affectsBudget: deductMissingFromBudget,
         tag: 'Balance Sync',
         effectiveDate,
-        createdAt: Date.now(),
+        createdAt,
+        syncGroupId,
+        syncResolved: false,
       });
     }
 
     await refreshTodaySnapshot(cycle);
+    return syncGroupId;
   });
+}
+
+export async function deleteSyncGroup(
+  cycle: BudgetCycle,
+  syncGroupId: string
+): Promise<void> {
+  await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
+    const rows = await db.transactions
+      .where('syncGroupId')
+      .equals(syncGroupId)
+      .toArray();
+    for (const row of rows) {
+      if (row.cycleId === cycle.id) {
+        await db.transactions.delete(row.id);
+      }
+    }
+    await refreshTodaySnapshot(cycle);
+  });
+}
+
+export async function resolveSyncDiscrepancy(
+  cycle: BudgetCycle,
+  syncGroupId: string,
+  resolved = true
+): Promise<() => Promise<void>> {
+  let previousRows: Transaction[] = [];
+  await db.transaction('rw', db.transactions, async () => {
+    const rows = await db.transactions
+      .where('syncGroupId')
+      .equals(syncGroupId)
+      .toArray();
+    previousRows = rows
+      .filter((r) => r.cycleId === cycle.id && r.type === 'sync_adjustment')
+      .map((r) => ({ ...r }));
+    for (const row of previousRows) {
+      await db.transactions.update(row.id, { syncResolved: resolved });
+    }
+  });
+
+  return async () => {
+    await db.transaction('rw', db.transactions, async () => {
+      for (const prev of previousRows) {
+        await db.transactions.update(prev.id, {
+          syncResolved: prev.syncResolved,
+        });
+      }
+    });
+  };
+}
+
+export async function attributeSyncDiscrepancy(
+  cycle: BudgetCycle,
+  syncGroupId: string,
+  data: Omit<
+    Transaction,
+    | 'id'
+    | 'cycleId'
+    | 'createdAt'
+    | 'syncGroupId'
+    | 'syncResolved'
+    | 'attributedFromSyncGroupId'
+  >
+): Promise<{ txId: string; undo: () => Promise<void> }> {
+  if (data.type === 'sync_adjustment') {
+    throw new Error('Cannot attribute a sync adjustment directly.');
+  }
+  const normalizedAmount = roundCurrency(data.amount);
+  if (!isFiniteNumber(normalizedAmount) || normalizedAmount <= 0) {
+    throw new Error('Enter a valid amount greater than ฿0.');
+  }
+  if (!isValidIsoDate(data.effectiveDate)) {
+    throw new Error('Invalid transaction date.');
+  }
+
+  let createdTxId = '';
+  let previousGroupRows: Transaction[] = [];
+
+  await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
+    const allGroupRows = await db.transactions
+      .where('syncGroupId')
+      .equals(syncGroupId)
+      .toArray();
+    previousGroupRows = allGroupRows
+      .filter((r) => r.cycleId === cycle.id && r.type === 'sync_adjustment')
+      .map((r) => ({ ...r }));
+
+    if (previousGroupRows.length === 0) {
+      throw new Error('This sync discrepancy has already been resolved.');
+    }
+
+    const deltas = getTransactionAccountDeltas({
+      type: data.type,
+      amount: normalizedAmount,
+      account: data.account,
+      toAccount: data.toAccount,
+    });
+
+    await applySyncGroupDelta(
+      cycle.id,
+      syncGroupId,
+      -deltas.cashDelta,
+      -deltas.bankDelta,
+      false,
+      {
+        effectiveDate: previousGroupRows[0].effectiveDate,
+        createdAt: previousGroupRows[0].createdAt,
+        affectsBudget: previousGroupRows.some((r) => Boolean(r.affectsBudget)),
+      }
+    );
+
+    createdTxId = crypto.randomUUID();
+    await db.transactions.add({
+      ...data,
+      amount: normalizedAmount,
+      id: createdTxId,
+      cycleId: cycle.id,
+      createdAt: Date.now(),
+      attributedFromSyncGroupId: syncGroupId,
+    });
+
+    await refreshTodaySnapshot(cycle);
+  });
+
+  const undo = async () => {
+    await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
+      await db.transactions.delete(createdTxId);
+      const currentGroupRows = await db.transactions
+        .where('syncGroupId')
+        .equals(syncGroupId)
+        .toArray();
+      for (const row of currentGroupRows) {
+        if (row.cycleId === cycle.id && row.type === 'sync_adjustment') {
+          await db.transactions.delete(row.id);
+        }
+      }
+      if (previousGroupRows.length > 0) {
+        await db.transactions.bulkPut(previousGroupRows);
+      }
+      await refreshTodaySnapshot(cycle);
+    });
+  };
+
+  return { txId: createdTxId, undo };
 }
 
 export async function updateCycleConfig(
@@ -415,7 +775,7 @@ export async function exportBackupJSON(): Promise<string> {
   ]);
   return JSON.stringify(
     {
-      version: 2,
+      version: 3,
       exportedAt: new Date().toISOString(),
       cycles,
       transactions,
@@ -564,6 +924,22 @@ function validateAndNormalizeBackup(parsed: unknown): {
     if (!isFiniteNumber(t.createdAt)) {
       throw new Error('Invalid transaction createdAt.');
     }
+    if (
+      t.syncGroupId !== undefined &&
+      (typeof t.syncGroupId !== 'string' || !t.syncGroupId.trim())
+    ) {
+      throw new Error('Invalid transaction syncGroupId.');
+    }
+    if (t.syncResolved !== undefined && typeof t.syncResolved !== 'boolean') {
+      throw new Error('Invalid transaction syncResolved.');
+    }
+    if (
+      t.attributedFromSyncGroupId !== undefined &&
+      (typeof t.attributedFromSyncGroupId !== 'string' ||
+        !t.attributedFromSyncGroupId.trim())
+    ) {
+      throw new Error('Invalid transaction attributedFromSyncGroupId.');
+    }
 
     txIds.add(t.id);
     return {
@@ -581,6 +957,14 @@ function validateAndNormalizeBackup(parsed: unknown): {
       note: typeof t.note === 'string' && t.note.trim() ? t.note : undefined,
       effectiveDate: t.effectiveDate,
       createdAt: t.createdAt,
+      syncGroupId:
+        typeof t.syncGroupId === 'string' ? t.syncGroupId.trim() : undefined,
+      syncResolved:
+        typeof t.syncResolved === 'boolean' ? t.syncResolved : undefined,
+      attributedFromSyncGroupId:
+        typeof t.attributedFromSyncGroupId === 'string'
+          ? t.attributedFromSyncGroupId.trim()
+          : undefined,
     };
   });
 

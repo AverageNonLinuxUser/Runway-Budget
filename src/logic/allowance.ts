@@ -1,4 +1,8 @@
-import { type BudgetCycle, type Transaction } from '../db/schema';
+import {
+  type BudgetCycle,
+  type SyncDiscrepancyGroup,
+  type Transaction,
+} from '../db/schema';
 
 export function roundCurrency(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
@@ -53,6 +57,120 @@ export function daysBetweenInclusive(startStr: string, endStr: string): number {
   return Math.max(1, diffDays + 1);
 }
 
+export function getTransactionAccountDeltas(
+  tx: Pick<Transaction, 'type' | 'amount' | 'account' | 'toAccount'>
+): { cashDelta: number; bankDelta: number } {
+  const amtSatang = toSatang(tx.amount);
+  let cashSatang = 0;
+  let bankSatang = 0;
+
+  if (tx.type === 'spend') {
+    if (tx.account === 'on_hand') cashSatang -= amtSatang;
+    else bankSatang -= amtSatang;
+  } else if (tx.type === 'income' || tx.type === 'sync_adjustment') {
+    if (tx.account === 'on_hand') cashSatang += amtSatang;
+    else bankSatang += amtSatang;
+  } else if (tx.type === 'transfer' && tx.toAccount) {
+    if (tx.account === 'on_hand' && tx.toAccount === 'bank') {
+      cashSatang -= amtSatang;
+      bankSatang += amtSatang;
+    } else if (tx.account === 'bank' && tx.toAccount === 'on_hand') {
+      bankSatang -= amtSatang;
+      cashSatang += amtSatang;
+    }
+  }
+
+  return {
+    cashDelta: fromSatang(cashSatang),
+    bankDelta: fromSatang(bankSatang),
+  };
+}
+
+export function deriveSyncDiscrepancyGroups(
+  txs: Transaction[]
+): SyncDiscrepancyGroup[] {
+  const groups = new Map<
+    string,
+    {
+      syncGroupId: string;
+      cycleId: string;
+      effectiveDate: string;
+      createdAt: number;
+      cashSatang: number;
+      bankSatang: number;
+      deductMissingFromBudget: boolean;
+      allRowsResolved: boolean;
+    }
+  >();
+
+  for (const tx of txs) {
+    if (tx.type !== 'sync_adjustment' || !tx.syncGroupId) continue;
+    const amtSatang = toSatang(tx.amount);
+    const existing = groups.get(tx.syncGroupId);
+    if (!existing) {
+      groups.set(tx.syncGroupId, {
+        syncGroupId: tx.syncGroupId,
+        cycleId: tx.cycleId,
+        effectiveDate: tx.effectiveDate,
+        createdAt: tx.createdAt,
+        cashSatang: tx.account === 'on_hand' ? amtSatang : 0,
+        bankSatang: tx.account === 'bank' ? amtSatang : 0,
+        deductMissingFromBudget: Boolean(tx.affectsBudget),
+        allRowsResolved: Boolean(tx.syncResolved),
+      });
+    } else {
+      if (tx.account === 'on_hand') existing.cashSatang += amtSatang;
+      else existing.bankSatang += amtSatang;
+      if (tx.affectsBudget) existing.deductMissingFromBudget = true;
+      if (!tx.syncResolved) existing.allRowsResolved = false;
+      if (tx.createdAt > existing.createdAt) existing.createdAt = tx.createdAt;
+      if (tx.effectiveDate > existing.effectiveDate) {
+        existing.effectiveDate = tx.effectiveDate;
+      }
+    }
+  }
+
+  return Array.from(groups.values())
+    .map((g) => {
+      const netSatang = g.cashSatang + g.bankSatang;
+      const netDeductionSatang =
+        g.deductMissingFromBudget && netSatang < 0 ? -netSatang : 0;
+      const isZero = g.cashSatang === 0 && g.bankSatang === 0;
+      return {
+        syncGroupId: g.syncGroupId,
+        cycleId: g.cycleId,
+        effectiveDate: g.effectiveDate,
+        createdAt: g.createdAt,
+        cashDiff: fromSatang(g.cashSatang),
+        bankDiff: fromSatang(g.bankSatang),
+        netDiff: fromSatang(netSatang),
+        netBudgetDeduction: fromSatang(netDeductionSatang),
+        deductMissingFromBudget: g.deductMissingFromBudget,
+        resolved: isZero || g.allRowsResolved,
+      };
+    })
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export function computeSyncBudgetDeduction(txs: Transaction[]): number {
+  let deductionSatang = 0;
+
+  for (const tx of txs) {
+    if (tx.type === 'sync_adjustment' && !tx.syncGroupId && tx.affectsBudget) {
+      const amtSatang = toSatang(tx.amount);
+      if (amtSatang < 0) {
+        deductionSatang += -amtSatang;
+      }
+    }
+  }
+
+  for (const group of deriveSyncDiscrepancyGroups(txs)) {
+    deductionSatang += toSatang(group.netBudgetDeduction);
+  }
+
+  return fromSatang(deductionSatang);
+}
+
 export function computeBalances(cycle: BudgetCycle, txs: Transaction[]) {
   let onHandSatang = toSatang(cycle.initialOnHand);
   let bankSatang = toSatang(cycle.initialBank);
@@ -64,6 +182,11 @@ export function computeBalances(cycle: BudgetCycle, txs: Transaction[]) {
   let remainingBudgetSatang = baseBudgetSatang;
   let extraBudgetIncomeSatang = 0;
 
+  const groupedSyncs = new Map<
+    string,
+    { netSatang: number; affectsBudget: boolean }
+  >();
+
   for (const tx of txs) {
     const amtSatang = toSatang(tx.amount);
     if (tx.type === 'spend') {
@@ -72,14 +195,32 @@ export function computeBalances(cycle: BudgetCycle, txs: Transaction[]) {
       if (tx.affectsBudget !== false) {
         remainingBudgetSatang -= amtSatang;
       }
-    } else if (tx.type === 'income' || tx.type === 'sync_adjustment') {
+    } else if (tx.type === 'income') {
       if (tx.account === 'on_hand') onHandSatang += amtSatang;
       else bankSatang += amtSatang;
       if (tx.affectsBudget) {
         remainingBudgetSatang += amtSatang;
-        if (tx.type === 'income' && amtSatang > 0) {
+        if (amtSatang > 0) {
           extraBudgetIncomeSatang += amtSatang;
         }
+      }
+    } else if (tx.type === 'sync_adjustment') {
+      if (tx.account === 'on_hand') onHandSatang += amtSatang;
+      else bankSatang += amtSatang;
+
+      if (tx.syncGroupId) {
+        const curr = groupedSyncs.get(tx.syncGroupId);
+        if (!curr) {
+          groupedSyncs.set(tx.syncGroupId, {
+            netSatang: amtSatang,
+            affectsBudget: Boolean(tx.affectsBudget),
+          });
+        } else {
+          curr.netSatang += amtSatang;
+          if (tx.affectsBudget) curr.affectsBudget = true;
+        }
+      } else if (tx.affectsBudget) {
+        remainingBudgetSatang += amtSatang;
       }
     } else if (tx.type === 'transfer' && tx.toAccount) {
       if (tx.account === 'on_hand' && tx.toAccount === 'bank') {
@@ -89,6 +230,12 @@ export function computeBalances(cycle: BudgetCycle, txs: Transaction[]) {
         bankSatang -= amtSatang;
         onHandSatang += amtSatang;
       }
+    }
+  }
+
+  for (const g of groupedSyncs.values()) {
+    if (g.affectsBudget && g.netSatang < 0) {
+      remainingBudgetSatang += g.netSatang;
     }
   }
 

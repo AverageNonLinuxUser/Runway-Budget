@@ -16,8 +16,16 @@ import {
   type AppSettings,
   type Transaction,
 } from './db/schema';
-import { refreshTodaySnapshot } from './db/repository';
-import { computeBalances, getLocalDateString } from './logic/allowance';
+import {
+  refreshTodaySnapshot,
+  resolveSyncDiscrepancy,
+} from './db/repository';
+import {
+  computeBalances,
+  deriveSyncDiscrepancyGroups,
+  getLocalDateString,
+} from './logic/allowance';
+import { AttributeDiscrepancyModal } from './components/AttributeDiscrepancyModal';
 import { CockpitView } from './components/CockpitView';
 import { ConfigsView } from './components/ConfigsView';
 import { OnboardingView } from './components/OnboardingView';
@@ -117,6 +125,9 @@ export default function App() {
     initialShortcut.account
   );
   const [syncOpen, setSyncOpen] = useState(false);
+  const [attributingGroupId, setAttributingGroupId] = useState<string | null>(
+    null
+  );
 
   const [toastBanner, setToastBanner] = useState<{
     id: number;
@@ -225,6 +236,20 @@ export default function App() {
   const balances = computeBalances(activeCycle, txs);
   const lockedAllowance = Math.max(0, todaySnapshot?.lockedAllowance ?? 0);
   const isPastDeadline = today > activeCycle.endDate;
+  const activeAttributionGroup = attributingGroupId
+    ? (deriveSyncDiscrepancyGroups(txs).find(
+        (g) => g.syncGroupId === attributingGroupId
+      ) ?? null)
+    : null;
+
+  const handleResolveSyncGroup = async (syncGroupId: string) => {
+    try {
+      const undo = await resolveSyncDiscrepancy(activeCycle, syncGroupId, true);
+      showToast('Remainder kept as balance adjustment', undo);
+    } catch {
+      showToast('Unable to resolve discrepancy');
+    }
+  };
 
   return (
     <div className="min-h-[100dvh] w-full bg-slate-950 text-slate-100 flex flex-col">
@@ -331,6 +356,8 @@ export default function App() {
             today={today}
             onOpenSync={() => setSyncOpen(true)}
             onEditTransaction={openEditLog}
+            onAttributeSyncGroup={(gid) => setAttributingGroupId(gid)}
+            onResolveSyncGroup={handleResolveSyncGroup}
           />
         )}
       </main>
@@ -369,6 +396,7 @@ export default function App() {
           presetAccount={presetAccount}
           onClose={() => setLogOpen(false)}
           onNotify={showToast}
+          onAttributeSyncGroup={(gid) => setAttributingGroupId(gid)}
         />
       )}
 
@@ -378,7 +406,19 @@ export default function App() {
           currentOnHand={balances.onHand}
           currentBank={balances.bank}
           onClose={() => setSyncOpen(false)}
-          onNotify={(msg) => showToast(msg)}
+          onNotify={showToast}
+        />
+      )}
+
+      {activeAttributionGroup && (
+        <AttributeDiscrepancyModal
+          key={activeAttributionGroup.syncGroupId}
+          cycle={activeCycle}
+          group={activeAttributionGroup}
+          settings={appSettings}
+          today={today}
+          onClose={() => setAttributingGroupId(null)}
+          onNotify={showToast}
         />
       )}
     </div>
