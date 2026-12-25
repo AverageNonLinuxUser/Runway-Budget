@@ -141,6 +141,72 @@ export async function addTransaction(
   });
 }
 
+export async function addTransactions(
+  cycle: BudgetCycle,
+  entries: Array<Omit<Transaction, 'id' | 'cycleId' | 'createdAt'>>
+): Promise<string[]> {
+  if (entries.length === 0) return [];
+  return db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
+    const existingTxs = await db.transactions
+      .where('cycleId')
+      .equals(cycle.id)
+      .toArray();
+
+    const baseCreatedAt = Date.now();
+    const newTxs: Transaction[] = entries.map((entry, idx) => {
+      const normalizedAmount = roundCurrency(entry.amount);
+      if (!isFiniteNumber(normalizedAmount) || normalizedAmount <= 0) {
+        throw new Error('Each entry must have an amount greater than ฿0.');
+      }
+      if (!isValidIsoDate(entry.effectiveDate)) {
+        throw new Error('Each entry must have a valid date.');
+      }
+      if (!VALID_ACCOUNTS.has(entry.account)) {
+        throw new Error('Each entry must have a valid account.');
+      }
+      if (!VALID_TX_TYPES.has(entry.type)) {
+        throw new Error('Each entry must have a valid transaction type.');
+      }
+      return {
+        ...entry,
+        amount: normalizedAmount,
+        id: crypto.randomUUID(),
+        cycleId: cycle.id,
+        createdAt: baseCreatedAt + idx,
+      };
+    });
+
+    assertValidResultingBalances(cycle, existingTxs, [...existingTxs, ...newTxs]);
+
+    await db.transactions.bulkAdd(newTxs);
+
+    const today = getLocalDateString();
+    if (newTxs.some((tx) => affectsMorningLock(tx, today))) {
+      await refreshTodaySnapshot(cycle);
+    }
+    return newTxs.map((tx) => tx.id);
+  });
+}
+
+export async function deleteTransactions(
+  cycle: BudgetCycle,
+  txIds: string[]
+): Promise<void> {
+  if (txIds.length === 0) return;
+  await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
+    const existing = await db.transactions.bulkGet(txIds);
+    const toDelete = existing.filter(
+      (tx): tx is Transaction => Boolean(tx && tx.cycleId === cycle.id)
+    );
+    if (toDelete.length === 0) return;
+    await db.transactions.bulkDelete(toDelete.map((tx) => tx.id));
+    const today = getLocalDateString();
+    if (toDelete.some((tx) => affectsMorningLock(tx, today))) {
+      await refreshTodaySnapshot(cycle);
+    }
+  });
+}
+
 async function applySyncGroupDelta(
   cycleId: string,
   syncGroupId: string,

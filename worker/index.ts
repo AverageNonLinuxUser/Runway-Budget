@@ -1,0 +1,517 @@
+export interface AssetFetcher {
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+export interface RateLimitBinding {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
+export interface Env {
+  ASSETS: AssetFetcher;
+  SCAN_RATE_LIMITER?: RateLimitBinding;
+}
+
+export interface WorkerDeps {
+  fetchFn?: typeof fetch;
+  logFn?: (entry: Record<string, unknown>) => void;
+  nowFn?: () => number;
+  timeoutMs?: number;
+}
+
+export const MAX_BODY_BYTES = 2_097_152; // 2 MB
+export const MISTRAL_API_URL = 'https://api.mistral.ai/v1/chat/completions';
+export const MISTRAL_TIMEOUT_MS = 25_000;
+export const MISTRAL_MAX_TOKENS = 1024;
+export const MISTRAL_MODEL_REGEX = /^[a-zA-Z0-9._:-]{1,64}$/;
+export const IMAGE_DATA_URL_REGEX =
+  /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+const BEARER_KEY_REGEX = /^Bearer ([A-Za-z0-9._~+/=-]{8,256})$/;
+const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const CONTENT_LENGTH_REGEX = /^\d+$/;
+
+const API_HEADERS: Record<string, string> = {
+  'Content-Type': 'application/json; charset=utf-8',
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+};
+
+function jsonResponse(
+  status: number,
+  body: Record<string, unknown>,
+  extraHeaders?: Record<string, string>
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...API_HEADERS,
+      ...extraHeaders,
+    },
+  });
+}
+
+function defaultLog(entry: Record<string, unknown>): void {
+  console.log(JSON.stringify(entry));
+}
+
+function isSameOriginRequest(request: Request, url: URL): boolean {
+  const origin = request.headers.get('origin');
+  const secFetchSite = request.headers.get('sec-fetch-site');
+
+  if (origin !== null && origin !== url.origin) {
+    return false;
+  }
+  if (secFetchSite !== null && secFetchSite !== 'same-origin') {
+    return false;
+  }
+  return origin !== null || secFetchSite !== null;
+}
+
+function isValidIsoDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !ISO_DATE_REGEX.test(value)) {
+    return false;
+  }
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+function stripControlChars(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      out += ' ';
+    } else {
+      out += input[i];
+    }
+  }
+  return out;
+}
+
+function sanitizeTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = stripControlChars(item).replace(/\s+/g, ' ').trim().slice(0, 32);
+    if (cleaned) {
+      result.push(cleaned);
+      if (result.length >= 30) break;
+    }
+  }
+  return result;
+}
+
+async function readBodyWithLimit(
+  request: Request,
+  maxBytes: number
+): Promise<{ ok: true; text: string } | { ok: false; status: number; code: string; error: string }> {
+  const contentLengthHeader = request.headers.get('content-length');
+  if (contentLengthHeader !== null) {
+    const trimmed = contentLengthHeader.trim();
+    if (CONTENT_LENGTH_REGEX.test(trimmed)) {
+      const declaredLength = Number(trimmed);
+      if (declaredLength > maxBytes) {
+        return {
+          ok: false,
+          status: 413,
+          code: 'PAYLOAD_TOO_LARGE',
+          error: 'Image payload exceeds 2 MB limit.',
+        };
+      }
+    }
+  }
+
+  if (!request.body) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'EMPTY_BODY',
+      error: 'Request body is required.',
+    };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return {
+          ok: false,
+          status: 413,
+          code: 'PAYLOAD_TOO_LARGE',
+          error: 'Image payload exceeds 2 MB limit.',
+        };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      code: 'BODY_READ_ERROR',
+      error: 'Unable to read request body.',
+    };
+  }
+
+  if (totalBytes === 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'EMPTY_BODY',
+      error: 'Request body is required.',
+    };
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return { ok: true, text: new TextDecoder().decode(merged) };
+}
+
+function buildSystemPrompt(tags: string[], today: string | undefined): string {
+  const tagInstruction =
+    tags.length > 0
+      ? `Choose "tag" strictly from this list when one fits, otherwise omit or set null: ${JSON.stringify(tags)}.`
+      : 'Set "tag" to null.';
+  const dateInstruction = today
+    ? `Today is ${today}. If the receipt shows no readable date, omit "date" or set null.`
+    : 'If the receipt shows no readable date, omit "date" or set null.';
+
+  return [
+    'You extract expense entries from photos of receipts (Thai and/or English).',
+    'Return ONLY valid JSON matching: {"entries":[{"amount":number,"note":string,"date":"YYYY-MM-DD"|null,"tag":string|null,"currency":string}]}.',
+    'Rules:',
+    '- Return one entry per distinct receipt in the photo using the final net total paid.',
+    '- Do NOT split line items of the same receipt into separate entries.',
+    '- If multiple separate receipts appear in the photo, return one entry for each receipt.',
+    '- If no receipt is visible or no total can be read, return {"entries":[]}.',
+    '- "amount" must be a positive number (no currency symbols or commas).',
+    '- "note" should be a short merchant or expense summary (max 80 characters).',
+    '- "currency" should be an ISO 4217 code (default "THB" for Thai Baht / ฿).',
+    '- Convert Thai Buddhist Era years (BE, e.g. 2569) to Gregorian years (subtract 543, e.g. 2026).',
+    `- ${tagInstruction}`,
+    `- ${dateInstruction}`,
+  ].join('\n');
+}
+
+function extractAssistantText(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const choices = (payload as { choices?: unknown }).choices;
+  if (!Array.isArray(choices) || choices.length === 0) return null;
+  const message = (choices[0] as { message?: unknown })?.message;
+  if (!message || typeof message !== 'object') return null;
+  const content = (message as { content?: unknown }).content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const joined = content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
+          return (part as { text: string }).text;
+        }
+        return '';
+      })
+      .join('')
+      .trim();
+    return joined || null;
+  }
+  return null;
+}
+
+function parseEntriesFromAssistantText(rawText: string): unknown[] | null {
+  let cleaned = rawText.trim();
+  if (cleaned.startsWith('```')) {
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const entries = (parsed as { entries?: unknown }).entries;
+  if (!Array.isArray(entries)) return null;
+  return entries.slice(0, 20).map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const rec = item as Record<string, unknown>;
+    return {
+      amount: rec.amount,
+      note: rec.note,
+      date: rec.date,
+      tag: rec.tag,
+      currency: rec.currency,
+    };
+  });
+}
+
+function isTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: unknown }).name;
+  return name === 'TimeoutError' || name === 'AbortError';
+}
+
+export function createWorkerHandler(deps: WorkerDeps = {}) {
+  const fetchFn = deps.fetchFn ?? fetch;
+  const logFn = deps.logFn ?? defaultLog;
+  const nowFn = deps.nowFn ?? Date.now;
+  const timeoutMs = deps.timeoutMs ?? MISTRAL_TIMEOUT_MS;
+
+  return {
+    async fetch(request: Request, env: Env): Promise<Response> {
+      const url = new URL(request.url);
+
+      if (!url.pathname.startsWith('/api/')) {
+        return env.ASSETS.fetch(request);
+      }
+
+      if (url.pathname !== '/api/scan-receipt') {
+        return jsonResponse(404, {
+          error: 'API route not found.',
+          code: 'NOT_FOUND',
+        });
+      }
+
+      const startMs = nowFn();
+      let loggedModel = '';
+
+      const emitLog = (
+        event: string,
+        status: number,
+        errorCode?: string
+      ) => {
+        logFn({
+          event,
+          status,
+          model: loggedModel || undefined,
+          durationMs: Math.max(0, nowFn() - startMs),
+          ...(errorCode ? { errorCode } : {}),
+        });
+      };
+
+      if (request.method !== 'POST') {
+        emitLog('scan_rejected', 405, 'METHOD_NOT_ALLOWED');
+        return jsonResponse(
+          405,
+          { error: 'Method not allowed.', code: 'METHOD_NOT_ALLOWED' },
+          { Allow: 'POST' }
+        );
+      }
+
+      if (!isSameOriginRequest(request, url)) {
+        emitLog('scan_rejected', 403, 'CROSS_ORIGIN_REJECTED');
+        return jsonResponse(403, {
+          error: 'Cross-origin requests are not allowed.',
+          code: 'CROSS_ORIGIN_REJECTED',
+        });
+      }
+
+      if (env.SCAN_RATE_LIMITER) {
+        const clientKey = request.headers.get('cf-connecting-ip') ?? 'unknown';
+        const { success } = await env.SCAN_RATE_LIMITER.limit({ key: clientKey });
+        if (!success) {
+          emitLog('scan_rejected', 429, 'RATE_LIMITED');
+          return jsonResponse(429, {
+            error: 'Too many scan requests. Wait a moment and retry.',
+            code: 'RATE_LIMITED',
+          });
+        }
+      }
+
+      const authHeader = request.headers.get('authorization') ?? '';
+      const authMatch = BEARER_KEY_REGEX.exec(authHeader);
+      if (!authMatch) {
+        emitLog('scan_rejected', 401, 'MISSING_OR_INVALID_AUTH');
+        return jsonResponse(401, {
+          error: 'Missing or invalid Mistral API key.',
+          code: 'MISSING_OR_INVALID_AUTH',
+        });
+      }
+      const apiKey = authMatch[1];
+
+      const bodyResult = await readBodyWithLimit(request, MAX_BODY_BYTES);
+      if (!bodyResult.ok) {
+        emitLog('scan_rejected', bodyResult.status, bodyResult.code);
+        return jsonResponse(bodyResult.status, {
+          error: bodyResult.error,
+          code: bodyResult.code,
+        });
+      }
+
+      let payload: unknown;
+      try {
+        payload = JSON.parse(bodyResult.text);
+      } catch {
+        emitLog('scan_rejected', 400, 'INVALID_JSON');
+        return jsonResponse(400, {
+          error: 'Invalid JSON request body.',
+          code: 'INVALID_JSON',
+        });
+      }
+
+      if (!payload || typeof payload !== 'object') {
+        emitLog('scan_rejected', 400, 'INVALID_PAYLOAD');
+        return jsonResponse(400, {
+          error: 'Invalid request payload.',
+          code: 'INVALID_PAYLOAD',
+        });
+      }
+
+      const { model, image, tags, today } = payload as {
+        model?: unknown;
+        image?: unknown;
+        tags?: unknown;
+        today?: unknown;
+      };
+
+      if (typeof model !== 'string' || !MISTRAL_MODEL_REGEX.test(model)) {
+        emitLog('scan_rejected', 400, 'INVALID_MODEL');
+        return jsonResponse(400, {
+          error: 'Invalid Mistral model ID.',
+          code: 'INVALID_MODEL',
+        });
+      }
+      loggedModel = model;
+
+      if (typeof image !== 'string' || !IMAGE_DATA_URL_REGEX.test(image)) {
+        emitLog('scan_rejected', 400, 'INVALID_IMAGE');
+        return jsonResponse(400, {
+          error: 'Image must be a base64 JPEG, PNG, or WebP data URL.',
+          code: 'INVALID_IMAGE',
+        });
+      }
+
+      const safeTags = sanitizeTags(tags);
+      const safeToday = isValidIsoDate(today) ? today : undefined;
+
+      const mistralBody = {
+        model,
+        temperature: 0,
+        max_tokens: MISTRAL_MAX_TOKENS,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: buildSystemPrompt(safeTags, safeToday) },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: 'Extract all receipt totals from this photo as JSON.',
+              },
+              {
+                type: 'image_url',
+                image_url: image,
+              },
+            ],
+          },
+        ],
+      };
+
+      let upstreamResponse: Response;
+      try {
+        upstreamResponse = await fetchFn(MISTRAL_API_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify(mistralBody),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        if (isTimeoutError(err)) {
+          emitLog('scan_error', 504, 'TIMEOUT');
+          return jsonResponse(504, {
+            error: 'Scan timed out. Retry with a clearer or smaller photo.',
+            code: 'TIMEOUT',
+          });
+        }
+        emitLog('scan_error', 502, 'UPSTREAM_NETWORK_ERROR');
+        return jsonResponse(502, {
+          error: 'Unable to reach Mistral API.',
+          code: 'UPSTREAM_NETWORK_ERROR',
+        });
+      }
+
+      if (!upstreamResponse.ok) {
+        const upStatus = upstreamResponse.status;
+        if (upStatus === 401 || upStatus === 403) {
+          emitLog('scan_error', 401, 'INVALID_API_KEY');
+          return jsonResponse(401, {
+            error: 'Invalid Mistral API key.',
+            code: 'INVALID_API_KEY',
+          });
+        }
+        if (upStatus === 429) {
+          emitLog('scan_error', 429, 'UPSTREAM_RATE_LIMIT');
+          return jsonResponse(429, {
+            error: 'Mistral rate limit reached. Wait and retry.',
+            code: 'UPSTREAM_RATE_LIMIT',
+          });
+        }
+        if (upStatus === 400 || upStatus === 404 || upStatus === 422) {
+          emitLog('scan_error', 400, 'UPSTREAM_BAD_REQUEST');
+          return jsonResponse(400, {
+            error: 'Mistral rejected the model or image.',
+            code: 'UPSTREAM_BAD_REQUEST',
+          });
+        }
+        emitLog('scan_error', 502, 'UPSTREAM_ERROR');
+        return jsonResponse(502, {
+          error: 'Mistral API returned an error. Retry shortly.',
+          code: 'UPSTREAM_ERROR',
+        });
+      }
+
+      let upstreamJson: unknown;
+      try {
+        upstreamJson = await upstreamResponse.json();
+      } catch {
+        emitLog('scan_error', 502, 'UPSTREAM_INVALID_JSON');
+        return jsonResponse(502, {
+          error: 'Mistral returned invalid JSON.',
+          code: 'UPSTREAM_INVALID_JSON',
+        });
+      }
+
+      const assistantText = extractAssistantText(upstreamJson);
+      if (!assistantText) {
+        emitLog('scan_error', 502, 'EMPTY_MODEL_OUTPUT');
+        return jsonResponse(502, {
+          error: 'Model returned an empty response.',
+          code: 'EMPTY_MODEL_OUTPUT',
+        });
+      }
+
+      const entries = parseEntriesFromAssistantText(assistantText);
+      if (!entries) {
+        emitLog('scan_error', 502, 'INVALID_MODEL_OUTPUT');
+        return jsonResponse(502, {
+          error: 'Model response could not be parsed as receipt entries.',
+          code: 'INVALID_MODEL_OUTPUT',
+        });
+      }
+
+      emitLog('scan_success', 200);
+      return jsonResponse(200, { entries });
+    },
+  };
+}
+
+export default createWorkerHandler();

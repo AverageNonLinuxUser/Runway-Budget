@@ -1,0 +1,267 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  createWorkerHandler,
+  MAX_BODY_BYTES,
+  type Env,
+} from './index';
+
+const TEST_ORIGIN = 'https://runway.example';
+const TEST_KEY = 'sk-test-secret-key-12345678';
+const VALID_IMAGE = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+
+function makeEnv(overrides?: Partial<Env>): {
+  env: Env;
+  assetFetch: ReturnType<typeof vi.fn>;
+} {
+  const assetFetch = vi.fn(async () => new Response('asset', { status: 200 }));
+  return {
+    env: {
+      ASSETS: { fetch: assetFetch },
+      ...overrides,
+    },
+    assetFetch,
+  };
+}
+
+function makeScanRequest(
+  body: string | ReadableStream<Uint8Array>,
+  headers: Record<string, string> = {}
+): Request {
+  const defaultHeaders: Record<string, string> = {
+    Origin: TEST_ORIGIN,
+    'Sec-Fetch-Site': 'same-origin',
+    Authorization: `Bearer ${TEST_KEY}`,
+    'Content-Type': 'application/json',
+    ...headers,
+  };
+  return new Request(`${TEST_ORIGIN}/api/scan-receipt`, {
+    method: 'POST',
+    headers: defaultHeaders,
+    body,
+    // Required by Node/undici when passing a ReadableStream body
+    duplex: 'half',
+  } as RequestInit);
+}
+
+describe('worker /api/scan-receipt', () => {
+  it('routes non-/api/* requests to ASSETS and returns JSON 404 for unknown /api/*', async () => {
+    const { env, assetFetch } = makeEnv();
+    const handler = createWorkerHandler();
+
+    const assetRes = await handler.fetch(new Request(`${TEST_ORIGIN}/cockpit`), env);
+    expect(assetRes.status).toBe(200);
+    expect(assetFetch).toHaveBeenCalledTimes(1);
+
+    assetFetch.mockClear();
+    const unknownRes = await handler.fetch(new Request(`${TEST_ORIGIN}/api/nope`), env);
+    expect(unknownRes.status).toBe(404);
+    expect(unknownRes.headers.get('cache-control')).toBe('no-store');
+    expect(unknownRes.headers.get('content-type')).toContain('application/json');
+    expect(assetFetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-POST methods with 405 and Allow: POST', async () => {
+    const { env } = makeEnv();
+    const handler = createWorkerHandler();
+
+    const res = await handler.fetch(
+      new Request(`${TEST_ORIGIN}/api/scan-receipt`, { method: 'GET' }),
+      env
+    );
+    expect(res.status).toBe(405);
+    expect(res.headers.get('allow')).toBe('POST');
+    expect(res.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('enforces same-origin and never sends wildcard CORS headers', async () => {
+    const { env } = makeEnv();
+    const handler = createWorkerHandler();
+
+    const crossOrigin = await handler.fetch(
+      makeScanRequest(JSON.stringify({ model: 'ministral-8b-2512', image: VALID_IMAGE }), {
+        Origin: 'https://evil.example',
+        'Sec-Fetch-Site': 'cross-site',
+      }),
+      env
+    );
+    expect(crossOrigin.status).toBe(403);
+    expect(crossOrigin.headers.get('access-control-allow-origin')).toBeNull();
+
+    const missingHeaders = await handler.fetch(
+      new Request(`${TEST_ORIGIN}/api/scan-receipt`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${TEST_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ model: 'ministral-8b-2512', image: VALID_IMAGE }),
+      }),
+      env
+    );
+    expect(missingHeaders.status).toBe(403);
+  });
+
+  it('enforces rate limiter binding when configured', async () => {
+    const limit = vi.fn(async () => ({ success: false }));
+    const { env } = makeEnv({ SCAN_RATE_LIMITER: { limit } });
+    const handler = createWorkerHandler();
+
+    const res = await handler.fetch(
+      makeScanRequest(JSON.stringify({ model: 'ministral-8b-2512', image: VALID_IMAGE })),
+      env
+    );
+    expect(res.status).toBe(429);
+    expect(limit).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects missing or malformed Authorization header with 401', async () => {
+    const { env } = makeEnv();
+    const handler = createWorkerHandler();
+
+    const res = await handler.fetch(
+      makeScanRequest(JSON.stringify({ model: 'ministral-8b-2512', image: VALID_IMAGE }), {
+        Authorization: 'Basic abc12345',
+      }),
+      env
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('fast-rejects Content-Length > 2 MB and aborts oversized streams', async () => {
+    const { env } = makeEnv();
+    const handler = createWorkerHandler();
+
+    const fastRes = await handler.fetch(
+      makeScanRequest('{}', {
+        'Content-Length': String(MAX_BODY_BYTES + 1),
+      }),
+      env
+    );
+    expect(fastRes.status).toBe(413);
+
+    let pulled = 0;
+    const hugeStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(new Uint8Array(600_000));
+        if (pulled > 10) controller.close();
+      },
+    });
+    const streamRes = await handler.fetch(makeScanRequest(hugeStream), env);
+    expect(streamRes.status).toBe(413);
+    expect(pulled).toBeLessThanOrEqual(5);
+  });
+
+  it('validates model allowlist and image data URL format', async () => {
+    const { env } = makeEnv();
+    const handler = createWorkerHandler();
+
+    const badModel = await handler.fetch(
+      makeScanRequest(JSON.stringify({ model: '../evil model', image: VALID_IMAGE })),
+      env
+    );
+    expect(badModel.status).toBe(400);
+
+    const badImage = await handler.fetch(
+      makeScanRequest(
+        JSON.stringify({
+          model: 'ministral-8b-2512',
+          image: 'data:image/svg+xml;base64,PHN2Zz4=',
+        })
+      ),
+      env
+    );
+    expect(badImage.status).toBe(400);
+  });
+
+  it('forwards valid scan to Mistral, strips markdown fences, and never logs secrets', async () => {
+    const logs: Array<Record<string, unknown>> = [];
+    const fetchFn = vi.fn<typeof fetch>(async (_input, init) => {
+      const sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(sent.model).toBe('ministral-8b-2512');
+      expect(sent.temperature).toBe(0);
+      expect(sent.max_tokens).toBeTypeOf('number');
+      expect(sent.response_format).toEqual({ type: 'json_object' });
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  '```json\n{"entries":[{"amount":145,"note":"Pad Thai","date":"2026-12-25","tag":"Food","currency":"THB"}]}\n```',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const { env } = makeEnv();
+    const handler = createWorkerHandler({
+      fetchFn,
+      logFn: (entry) => logs.push(entry),
+    });
+
+    const res = await handler.fetch(
+      makeScanRequest(
+        JSON.stringify({
+          model: 'ministral-8b-2512',
+          image: VALID_IMAGE,
+          tags: ['Food', 'Coffee'],
+          today: '2026-12-25',
+        })
+      ),
+      env
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(res.headers.get('access-control-allow-origin')).toBeNull();
+    const data = (await res.json()) as { entries: Array<{ amount: number }> };
+    expect(data.entries).toHaveLength(1);
+    expect(data.entries[0].amount).toBe(145);
+
+    const logText = JSON.stringify(logs);
+    expect(logText).not.toContain(TEST_KEY);
+    expect(logText).not.toContain(VALID_IMAGE);
+    expect(logText).not.toContain('Pad Thai');
+  });
+
+  it('maps upstream 401, 429, timeout (504), and invalid output (502)', async () => {
+    const { env } = makeEnv();
+
+    const makeWithFetch = (fetchFn: typeof fetch) =>
+      createWorkerHandler({ fetchFn, logFn: () => undefined });
+
+    const reqBody = JSON.stringify({ model: 'ministral-8b-2512', image: VALID_IMAGE });
+
+    const r401 = await makeWithFetch(async () => new Response('unauthorized', { status: 401 })).fetch(
+      makeScanRequest(reqBody),
+      env
+    );
+    expect(r401.status).toBe(401);
+
+    const r429 = await makeWithFetch(async () => new Response('rate limited', { status: 429 })).fetch(
+      makeScanRequest(reqBody),
+      env
+    );
+    expect(r429.status).toBe(429);
+
+    const rTimeout = await makeWithFetch(async () => {
+      const err = new Error('Timed out');
+      err.name = 'TimeoutError';
+      throw err;
+    }).fetch(makeScanRequest(reqBody), env);
+    expect(rTimeout.status).toBe(504);
+
+    const rBadOutput = await makeWithFetch(
+      async () =>
+        new Response(
+          JSON.stringify({ choices: [{ message: { content: 'not json at all' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+    ).fetch(makeScanRequest(reqBody), env);
+    expect(rBadOutput.status).toBe(502);
+  });
+});

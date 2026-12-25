@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   BarChart3,
+  Camera,
   Plus,
   RefreshCw,
   Settings,
@@ -29,6 +30,7 @@ import { AttributeDiscrepancyModal } from './components/AttributeDiscrepancyModa
 import { CockpitView } from './components/CockpitView';
 import { ConfigsView } from './components/ConfigsView';
 import { OnboardingView } from './components/OnboardingView';
+import { ScanReceiptsView } from './components/ScanReceiptsView';
 import { StatsView } from './components/StatsView';
 import { SyncBalancesModal } from './components/SyncBalancesModal';
 import { TransactionModal } from './components/TransactionModal';
@@ -115,9 +117,18 @@ export default function App() {
   const todaySnapshot = useLiveQuery(() => db.dailySnapshots.get(today), [today]);
 
   // Navigation & Modals
-  const [activeTab, setActiveTab] = useState<'cockpit' | 'stats' | 'configs'>(
-    'cockpit'
-  );
+  const [activeTab, setActiveTab] = useState<
+    'cockpit' | 'stats' | 'configs' | 'scan'
+  >('cockpit');
+  const [previousTab, setPreviousTab] = useState<
+    'cockpit' | 'stats' | 'configs'
+  >('cockpit');
+  const openScanPage = () => {
+    if (activeTab !== 'scan') {
+      setPreviousTab(activeTab);
+    }
+    setActiveTab('scan');
+  };
   const [logOpen, setLogOpen] = useState(initialShortcut.open);
   const [modalSessionKey, setModalSessionKey] = useState(0);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
@@ -304,6 +315,18 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={openScanPage}
+              className={`h-10 px-3.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition ${
+                activeTab === 'scan'
+                  ? 'bg-emerald-500/20 border-emerald-500 text-emerald-300'
+                  : 'bg-slate-900 border-slate-800 text-slate-200 hover:border-slate-700'
+              }`}
+              aria-label="Scan Receipts"
+            >
+              <Camera className="w-3.5 h-3.5" /> Scan
+            </button>
+            <button
+              type="button"
               onClick={() => openNewLog()}
               className="h-10 px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 bg-emerald-500 text-slate-950 hover:bg-emerald-400 transition"
             >
@@ -329,7 +352,18 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'stats' ? (
+        {activeTab === 'scan' ? (
+          <ScanReceiptsView
+            cycle={activeCycle}
+            transactions={txs}
+            settings={appSettings}
+            today={today}
+            onBack={() => setActiveTab(previousTab)}
+            onOpenConfigs={() => setActiveTab('configs')}
+            onSaved={() => setActiveTab('cockpit')}
+            onNotify={showToast}
+          />
+        ) : activeTab === 'stats' ? (
           <StatsView
             cycle={activeCycle}
             transactions={txs}
@@ -366,14 +400,26 @@ export default function App() {
 
       {/* Mobile-Only Thumb-Zone Bottom Bar */}
       <footer className="md:hidden fixed bottom-0 inset-x-0 bg-slate-950/90 backdrop-blur border-t border-slate-800 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] pointer-events-none z-30">
-        <div className="w-full max-w-md mx-auto flex gap-3 pointer-events-auto">
+        <div className="w-full max-w-md mx-auto flex gap-2.5 pointer-events-auto">
           <button
             type="button"
             onClick={() => setSyncOpen(true)}
-            className="h-14 w-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-300 transition"
+            className="h-14 w-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-300 transition shrink-0"
             aria-label="Sync Accounts"
           >
             <RefreshCw className="w-5 h-5" />
+          </button>
+          <button
+            type="button"
+            onClick={openScanPage}
+            className={`h-14 w-14 rounded-2xl border flex items-center justify-center transition shrink-0 ${
+              activeTab === 'scan'
+                ? 'bg-emerald-500/20 border-emerald-500 text-emerald-300'
+                : 'bg-slate-900 border-slate-800 text-slate-300'
+            }`}
+            aria-label="Scan Receipts"
+          >
+            <Camera className="w-5 h-5" />
           </button>
           <button
             type="button"

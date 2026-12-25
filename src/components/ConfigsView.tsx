@@ -10,6 +10,9 @@ import {
   HardDrive,
   AlertTriangle,
   Trash2,
+  Eye,
+  EyeOff,
+  ScanLine,
 } from 'lucide-react';
 import {
   type Account,
@@ -27,6 +30,15 @@ import {
   updateCycleConfig,
 } from '../db/repository';
 import { getLocalDateString, roundCurrency } from '../logic/allowance';
+import {
+  clearMistralApiKey,
+  getMistralApiKey,
+  getMistralModel,
+  isValidMistralModel,
+  MISTRAL_MODEL_PRESETS,
+  setMistralApiKey,
+  setMistralModel,
+} from '../logic/receiptScan';
 
 interface ConfigsViewProps {
   cycle: BudgetCycle;
@@ -83,6 +95,39 @@ export function ConfigsView({
   // Backup & Storage State
   const [isPersisted, setIsPersisted] = useState<boolean | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Receipt Scanner (Mistral BYOK - localStorage only, excluded from JSON backup)
+  const [mistralKeyInput, setMistralKeyInput] = useState(() => getMistralApiKey());
+  const [showMistralKey, setShowMistralKey] = useState(false);
+  const [mistralModelInput, setMistralModelInput] = useState(() =>
+    getMistralModel()
+  );
+  const [hasSavedKey, setHasSavedKey] = useState(() =>
+    Boolean(getMistralApiKey())
+  );
+
+  const handleSaveMistralConfig = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedModel = mistralModelInput.trim();
+    if (!isValidMistralModel(cleanedModel)) {
+      onNotify('Invalid Mistral model ID');
+      return;
+    }
+    setMistralApiKey(mistralKeyInput);
+    setMistralModel(cleanedModel);
+    const trimmedKey = mistralKeyInput.trim();
+    setMistralKeyInput(trimmedKey);
+    setMistralModelInput(cleanedModel);
+    setHasSavedKey(Boolean(trimmedKey));
+    onNotify('Receipt scanner settings saved');
+  };
+
+  const handleClearMistralKey = () => {
+    clearMistralApiKey();
+    setMistralKeyInput('');
+    setHasSavedKey(false);
+    onNotify('Mistral API key cleared');
+  };
 
   useEffect(() => {
     if (!newCycleOpen) return;
@@ -423,7 +468,106 @@ export function ConfigsView({
         </div>
       </section>
 
-      {/* 3. Local Backup & Restore */}
+      {/* 3. Receipt Scanner (Mistral BYOK) */}
+      <form
+        onSubmit={handleSaveMistralConfig}
+        className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-3"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-xs uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+            <ScanLine className="w-3.5 h-3.5" /> Receipt Scanner
+          </h2>
+          {hasSavedKey && (
+            <span className="text-[11px] text-emerald-400 font-medium">
+              Key saved
+            </span>
+          )}
+        </div>
+
+        <label className="block">
+          <span className="text-xs text-slate-400">Mistral API Key</span>
+          <div className="mt-1 flex gap-2">
+            <div className="relative flex-1">
+              <input
+                type={showMistralKey ? 'text' : 'password'}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="Paste your Mistral key"
+                value={mistralKeyInput}
+                onChange={(e) => setMistralKeyInput(e.target.value)}
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 pl-3 pr-9 py-2 text-xs font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => setShowMistralKey((v) => !v)}
+                aria-label={showMistralKey ? 'Hide key' : 'Show key'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+              >
+                {showMistralKey ? (
+                  <EyeOff className="w-3.5 h-3.5" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
+            {hasSavedKey && (
+              <button
+                type="button"
+                onClick={handleClearMistralKey}
+                className="px-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-semibold text-rose-300"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          <span className="text-[11px] text-slate-500 mt-1 block">
+            Stored on this device only. Excluded from JSON backups.
+          </span>
+        </label>
+
+        <div className="space-y-2">
+          <span className="text-xs text-slate-400 block">Vision Model</span>
+          <div className="grid grid-cols-3 gap-1.5">
+            {MISTRAL_MODEL_PRESETS.map((preset) => (
+              <button
+                type="button"
+                key={preset.id}
+                onClick={() => setMistralModelInput(preset.id)}
+                className={`p-2 rounded-xl border text-left transition ${
+                  mistralModelInput.trim() === preset.id
+                    ? 'bg-emerald-500/20 border-emerald-500 text-emerald-300'
+                    : 'bg-slate-950 border-slate-800 text-slate-300'
+                }`}
+              >
+                <span className="text-[11px] font-semibold block truncate">
+                  {preset.label}
+                </span>
+                <span className="text-[10px] text-slate-400 block truncate">
+                  {preset.note}
+                </span>
+              </button>
+            ))}
+          </div>
+          <input
+            type="text"
+            aria-label="Custom Mistral model ID"
+            placeholder="Or enter custom model ID"
+            value={mistralModelInput}
+            onChange={(e) => setMistralModelInput(e.target.value)}
+            maxLength={64}
+            className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs font-mono"
+          />
+        </div>
+
+        <button
+          type="submit"
+          className="w-full py-2.5 rounded-xl bg-emerald-500 text-slate-950 font-semibold text-sm flex items-center justify-center gap-1.5"
+        >
+          <Check className="w-4 h-4" /> Save Scanner Settings
+        </button>
+      </form>
+
+      {/* 4. Local Backup & Restore */}
       <section className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-xs uppercase tracking-wider text-slate-400">
