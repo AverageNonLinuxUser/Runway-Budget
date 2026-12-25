@@ -181,7 +181,13 @@ describe('worker /api/scan-receipt', () => {
       expect(sent.model).toBe('ministral-8b-2512');
       expect(sent.temperature).toBe(0);
       expect(sent.max_tokens).toBeTypeOf('number');
-      expect(sent.response_format).toEqual({ type: 'json_object' });
+      expect(sent.response_format).toMatchObject({
+        type: 'json_schema',
+        json_schema: {
+          name: 'receipt_entries',
+          strict: true,
+        },
+      });
       return new Response(
         JSON.stringify({
           choices: [
@@ -263,5 +269,85 @@ describe('worker /api/scan-receipt', () => {
         )
     ).fetch(makeScanRequest(reqBody), env);
     expect(rBadOutput.status).toBe(502);
+  });
+
+  it('handles single object, bare array, thinking chunks, prose-wrapped JSON, and truncation', async () => {
+    const { env } = makeEnv();
+    const reqBody = JSON.stringify({ model: 'ministral-8b-2512', image: VALID_IMAGE });
+
+    const runWith = async (payload: unknown) => {
+      const handler = createWorkerHandler({
+        fetchFn: async () =>
+          new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        logFn: () => undefined,
+      });
+      return handler.fetch(makeScanRequest(reqBody), env);
+    };
+
+    const singleObj = await runWith({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              amount: 55,
+              note: 'Tea',
+              date: '2026-12-25',
+              tag: 'Coffee',
+              currency: 'THB',
+            }),
+          },
+        },
+      ],
+    });
+    expect(singleObj.status).toBe(200);
+    expect(((await singleObj.json()) as { entries: unknown[] }).entries).toHaveLength(1);
+
+    const bareArray = await runWith({
+      choices: [
+        {
+          message: {
+            content: [
+              { type: 'thinking', text: 'Ignore this thinking text' },
+              {
+                type: 'text',
+                text: 'Here is JSON: [{"amount":90,"note":"BTS","date":null,"tag":"Transit","currency":"THB"}]',
+              },
+            ],
+          },
+        },
+      ],
+    });
+    expect(bareArray.status).toBe(200);
+    expect(((await bareArray.json()) as { entries: unknown[] }).entries).toHaveLength(1);
+
+    const altKey = await runWith({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              receipts: [{ amount: 210, note: 'Dinner', date: '2026-12-25', tag: 'Food', currency: 'THB' }],
+            }),
+          },
+        },
+      ],
+    });
+    expect(altKey.status).toBe(200);
+    expect(((await altKey.json()) as { entries: unknown[] }).entries).toHaveLength(1);
+
+    const truncated = await runWith({
+      choices: [
+        {
+          finish_reason: 'length',
+          message: { content: '{"entries":[{"amount":120' },
+        },
+      ],
+    });
+    expect(truncated.status).toBe(502);
+    expect(((await truncated.json()) as { code: string }).code).toBe(
+      'TRUNCATED_MODEL_OUTPUT'
+    );
   });
 });

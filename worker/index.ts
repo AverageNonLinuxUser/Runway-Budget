@@ -210,45 +210,102 @@ function buildSystemPrompt(tags: string[], today: string | undefined): string {
   ].join('\n');
 }
 
-function extractAssistantText(payload: unknown): string | null {
-  if (!payload || typeof payload !== 'object') return null;
+const RECEIPT_RESPONSE_FORMAT = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'receipt_entries',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        entries: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              amount: { type: 'number' },
+              note: { type: 'string' },
+              date: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              tag: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              currency: { type: 'string' },
+            },
+            required: ['amount', 'note', 'date', 'tag', 'currency'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['entries'],
+      additionalProperties: false,
+    },
+  },
+} as const;
+
+function extractAssistantResult(payload: unknown): {
+  text: string | null;
+  finishReason?: string;
+} {
+  if (!payload || typeof payload !== 'object') return { text: null };
   const choices = (payload as { choices?: unknown }).choices;
-  if (!Array.isArray(choices) || choices.length === 0) return null;
-  const message = (choices[0] as { message?: unknown })?.message;
-  if (!message || typeof message !== 'object') return null;
+  if (!Array.isArray(choices) || choices.length === 0) return { text: null };
+  const first = choices[0] as { message?: unknown; finish_reason?: unknown };
+  const finishReason =
+    typeof first?.finish_reason === 'string' ? first.finish_reason : undefined;
+  const message = first?.message;
+  if (!message || typeof message !== 'object') return { text: null, finishReason };
   const content = (message as { content?: unknown }).content;
-  if (typeof content === 'string') return content;
+  if (typeof content === 'string') return { text: content, finishReason };
   if (Array.isArray(content)) {
     const joined = content
       .map((part) => {
         if (typeof part === 'string') return part;
-        if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
-          return (part as { text: string }).text;
+        if (part && typeof part === 'object') {
+          const rec = part as { type?: unknown; text?: unknown };
+          if (rec.type === 'thinking') return '';
+          if (typeof rec.text === 'string') return rec.text;
         }
         return '';
       })
       .join('')
       .trim();
-    return joined || null;
+    return { text: joined || null, finishReason };
   }
-  return null;
+  return { text: null, finishReason };
 }
 
-function parseEntriesFromAssistantText(rawText: string): unknown[] | null {
+function tryParseJsonLoose(rawText: string): unknown | undefined {
   let cleaned = rawText.trim();
-  if (cleaned.startsWith('```')) {
-    cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  const fencedMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (fencedMatch) {
+    cleaned = fencedMatch[1].trim();
   }
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(cleaned);
+    return JSON.parse(cleaned);
   } catch {
-    return null;
+    // Fall back to first JSON object or array slice when model adds prose
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      } catch {
+        // continue
+      }
+    }
+    const firstBracket = cleaned.indexOf('[');
+    const lastBracket = cleaned.lastIndexOf(']');
+    if (firstBracket !== -1 && lastBracket > firstBracket) {
+      try {
+        return JSON.parse(cleaned.slice(firstBracket, lastBracket + 1));
+      } catch {
+        // continue
+      }
+    }
+    return undefined;
   }
-  if (!parsed || typeof parsed !== 'object') return null;
-  const entries = (parsed as { entries?: unknown }).entries;
-  if (!Array.isArray(entries)) return null;
-  return entries.slice(0, 20).map((item) => {
+}
+
+function sanitizeParsedEntries(items: unknown[]): unknown[] {
+  return items.slice(0, 20).map((item) => {
     if (!item || typeof item !== 'object') return item;
     const rec = item as Record<string, unknown>;
     return {
@@ -259,6 +316,31 @@ function parseEntriesFromAssistantText(rawText: string): unknown[] | null {
       currency: rec.currency,
     };
   });
+}
+
+function parseEntriesFromAssistantText(rawText: string):
+  | { ok: true; entries: unknown[] }
+  | { ok: false; shape: 'invalid_json' | 'missing_entries' | 'primitive' } {
+  const parsed = tryParseJsonLoose(rawText);
+  if (parsed === undefined) {
+    return { ok: false, shape: 'invalid_json' };
+  }
+  if (Array.isArray(parsed)) {
+    return { ok: true, entries: sanitizeParsedEntries(parsed) };
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return { ok: false, shape: 'primitive' };
+  }
+  const obj = parsed as Record<string, unknown>;
+  for (const key of ['entries', 'receipts', 'items', 'expenses', 'transactions']) {
+    if (Array.isArray(obj[key])) {
+      return { ok: true, entries: sanitizeParsedEntries(obj[key] as unknown[]) };
+    }
+  }
+  if ('amount' in obj) {
+    return { ok: true, entries: sanitizeParsedEntries([obj]) };
+  }
+  return { ok: false, shape: 'missing_entries' };
 }
 
 function isTimeoutError(err: unknown): boolean {
@@ -294,7 +376,8 @@ export function createWorkerHandler(deps: WorkerDeps = {}) {
       const emitLog = (
         event: string,
         status: number,
-        errorCode?: string
+        errorCode?: string,
+        meta?: Record<string, unknown>
       ) => {
         logFn({
           event,
@@ -302,6 +385,7 @@ export function createWorkerHandler(deps: WorkerDeps = {}) {
           model: loggedModel || undefined,
           durationMs: Math.max(0, nowFn() - startMs),
           ...(errorCode ? { errorCode } : {}),
+          ...(meta ?? {}),
         });
       };
 
@@ -404,7 +488,7 @@ export function createWorkerHandler(deps: WorkerDeps = {}) {
         model,
         temperature: 0,
         max_tokens: MISTRAL_MAX_TOKENS,
-        response_format: { type: 'json_object' },
+        response_format: RECEIPT_RESPONSE_FORMAT,
         messages: [
           { role: 'system', content: buildSystemPrompt(safeTags, safeToday) },
           {
@@ -490,18 +574,35 @@ export function createWorkerHandler(deps: WorkerDeps = {}) {
         });
       }
 
-      const assistantText = extractAssistantText(upstreamJson);
+      const { text: assistantText, finishReason } =
+        extractAssistantResult(upstreamJson);
       if (!assistantText) {
-        emitLog('scan_error', 502, 'EMPTY_MODEL_OUTPUT');
+        emitLog('scan_error', 502, 'EMPTY_MODEL_OUTPUT', {
+          finishReason,
+          outputShape: 'empty',
+        });
         return jsonResponse(502, {
           error: 'Model returned an empty response.',
           code: 'EMPTY_MODEL_OUTPUT',
         });
       }
 
-      const entries = parseEntriesFromAssistantText(assistantText);
-      if (!entries) {
-        emitLog('scan_error', 502, 'INVALID_MODEL_OUTPUT');
+      const parsedResult = parseEntriesFromAssistantText(assistantText);
+      if (!parsedResult.ok) {
+        if (finishReason === 'length') {
+          emitLog('scan_error', 502, 'TRUNCATED_MODEL_OUTPUT', {
+            finishReason,
+            outputShape: parsedResult.shape,
+          });
+          return jsonResponse(502, {
+            error: 'Model response was cut off. Retry with a clearer photo.',
+            code: 'TRUNCATED_MODEL_OUTPUT',
+          });
+        }
+        emitLog('scan_error', 502, 'INVALID_MODEL_OUTPUT', {
+          finishReason,
+          outputShape: parsedResult.shape,
+        });
         return jsonResponse(502, {
           error: 'Model response could not be parsed as receipt entries.',
           code: 'INVALID_MODEL_OUTPUT',
@@ -509,7 +610,7 @@ export function createWorkerHandler(deps: WorkerDeps = {}) {
       }
 
       emitLog('scan_success', 200);
-      return jsonResponse(200, { entries });
+      return jsonResponse(200, { entries: parsedResult.entries });
     },
   };
 }
