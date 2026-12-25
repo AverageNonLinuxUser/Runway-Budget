@@ -78,7 +78,7 @@ describe('worker /api/scan-receipt', () => {
     const handler = createWorkerHandler();
 
     const crossOrigin = await handler.fetch(
-      makeScanRequest(JSON.stringify({ model: 'ministral-8b-2512', image: VALID_IMAGE }), {
+      makeScanRequest(JSON.stringify({ model: 'mistral-5-flash', image: VALID_IMAGE }), {
         Origin: 'https://evil.example',
         'Sec-Fetch-Site': 'cross-site',
       }),
@@ -94,7 +94,7 @@ describe('worker /api/scan-receipt', () => {
           Authorization: `Bearer ${TEST_KEY}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ model: 'ministral-8b-2512', image: VALID_IMAGE }),
+        body: JSON.stringify({ model: 'mistral-5-flash', image: VALID_IMAGE }),
       }),
       env
     );
@@ -107,7 +107,7 @@ describe('worker /api/scan-receipt', () => {
     const handler = createWorkerHandler();
 
     const res = await handler.fetch(
-      makeScanRequest(JSON.stringify({ model: 'ministral-8b-2512', image: VALID_IMAGE })),
+      makeScanRequest(JSON.stringify({ model: 'mistral-5-flash', image: VALID_IMAGE })),
       env
     );
     expect(res.status).toBe(429);
@@ -119,7 +119,7 @@ describe('worker /api/scan-receipt', () => {
     const handler = createWorkerHandler();
 
     const res = await handler.fetch(
-      makeScanRequest(JSON.stringify({ model: 'ministral-8b-2512', image: VALID_IMAGE }), {
+      makeScanRequest(JSON.stringify({ model: 'mistral-5-flash', image: VALID_IMAGE }), {
         Authorization: 'Basic abc12345',
       }),
       env
@@ -165,7 +165,7 @@ describe('worker /api/scan-receipt', () => {
     const badImage = await handler.fetch(
       makeScanRequest(
         JSON.stringify({
-          model: 'ministral-8b-2512',
+          model: 'mistral-5-flash',
           image: 'data:image/svg+xml;base64,PHN2Zz4=',
         })
       ),
@@ -178,7 +178,7 @@ describe('worker /api/scan-receipt', () => {
     const logs: Array<Record<string, unknown>> = [];
     const fetchFn = vi.fn<typeof fetch>(async (_input, init) => {
       const sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      expect(sent.model).toBe('ministral-8b-2512');
+      expect(sent.model).toBe('mistral-5-flash');
       expect(sent.temperature).toBe(0);
       expect(sent.max_tokens).toBeTypeOf('number');
       expect(sent.response_format).toMatchObject({
@@ -212,7 +212,7 @@ describe('worker /api/scan-receipt', () => {
     const res = await handler.fetch(
       makeScanRequest(
         JSON.stringify({
-          model: 'ministral-8b-2512',
+          model: 'mistral-5-flash',
           image: VALID_IMAGE,
           tags: ['Food', 'Coffee'],
           today: '2026-12-25',
@@ -240,7 +240,7 @@ describe('worker /api/scan-receipt', () => {
     const makeWithFetch = (fetchFn: typeof fetch) =>
       createWorkerHandler({ fetchFn, logFn: () => undefined });
 
-    const reqBody = JSON.stringify({ model: 'ministral-8b-2512', image: VALID_IMAGE });
+    const reqBody = JSON.stringify({ model: 'mistral-5-flash', image: VALID_IMAGE });
 
     const r401 = await makeWithFetch(async () => new Response('unauthorized', { status: 401 })).fetch(
       makeScanRequest(reqBody),
@@ -273,7 +273,7 @@ describe('worker /api/scan-receipt', () => {
 
   it('handles single object, bare array, thinking chunks, prose-wrapped JSON, and truncation', async () => {
     const { env } = makeEnv();
-    const reqBody = JSON.stringify({ model: 'ministral-8b-2512', image: VALID_IMAGE });
+    const reqBody = JSON.stringify({ model: 'mistral-5-flash', image: VALID_IMAGE });
 
     const runWith = async (payload: unknown) => {
       const handler = createWorkerHandler({

@@ -50,7 +50,9 @@ describe('receiptScan logic', () => {
   });
 
   it('validates Mistral model IDs with strict allowlist', () => {
-    expect(isValidMistralModel('ministral-8b-2512')).toBe(true);
+    expect(isValidMistralModel('mistral-5-flash')).toBe(true);
+    expect(isValidMistralModel('mistral-small-2603')).toBe(true);
+    expect(isValidMistralModel('mistral-large-4-0')).toBe(true);
     expect(isValidMistralModel('pixtral-12b-2409')).toBe(true);
     expect(isValidMistralModel('ft:model_v1.0:abc')).toBe(true);
     expect(isValidMistralModel('')).toBe(false);
@@ -228,7 +230,7 @@ describe('receiptScan logic', () => {
     const controller = new AbortController();
     const results = await runReceiptScanQueue(photos, {
       apiKey: 'test-key-123456',
-      model: 'ministral-8b-2512',
+      model: 'mistral-5-flash',
       tags: ['Coffee'],
       today: '2026-12-25',
       cycleStartDate: '2026-12-01',
@@ -313,11 +315,11 @@ describe('receiptScan logic', () => {
 
   it('excludes Mistral API key and model from JSON backups', async () => {
     setMistralApiKey('super-secret-mistral-key-9999');
-    setMistralModel('ministral-14b-2512');
+    setMistralModel('mistral-large-4-0');
 
     const backup = await exportBackupJSON();
     expect(backup).not.toContain('super-secret-mistral-key-9999');
-    expect(backup).not.toContain('ministral-14b-2512');
+    expect(backup).not.toContain('mistral-large-4-0');
     expect(backup).not.toContain('runway_mistral');
   });
 });

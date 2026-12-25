@@ -4,11 +4,11 @@ import { computeBalances, isValidIsoDate, roundCurrency } from './allowance';
 export const MISTRAL_API_KEY_STORAGE = 'runway_mistral_api_key';
 export const MISTRAL_MODEL_STORAGE = 'runway_mistral_model';
 
-export const DEFAULT_MISTRAL_MODEL = 'ministral-8b-2512';
+export const DEFAULT_MISTRAL_MODEL = 'mistral-5-flash';
 export const MISTRAL_MODEL_PRESETS = [
-  { id: 'ministral-3b-2512', label: 'Ministral 3B', note: '$0.10/M · Cheapest' },
-  { id: 'ministral-8b-2512', label: 'Ministral 8B', note: '$0.15/M · Default' },
-  { id: 'ministral-14b-2512', label: 'Ministral 14B', note: '$0.20/M · Best' },
+  { id: 'mistral-5-flash', label: 'Mistral 5 Flash', note: 'Default · Best value' },
+  { id: 'mistral-small-2603', label: 'Small 2603', note: 'GA budget' },
+  { id: 'mistral-large-4-0', label: 'Large 4.0', note: 'Max accuracy' },
 ] as const;
 
 export const MISTRAL_MODEL_REGEX = /^[a-zA-Z0-9._:-]{1,64}$/;
