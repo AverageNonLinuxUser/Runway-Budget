@@ -188,6 +188,9 @@ describe('worker /api/scan-receipt', () => {
           strict: true,
         },
       });
+      const messages = sent.messages as Array<{ role: string; content: string }>;
+      expect(messages[0].content).toContain('AFTER all discounts');
+      expect(messages[0].content).toContain('ส่วนลด');
       return new Response(
         JSON.stringify({
           choices: [
@@ -260,6 +263,19 @@ describe('worker /api/scan-receipt', () => {
       throw err;
     }).fetch(makeScanRequest(reqBody), env);
     expect(rTimeout.status).toBe(504);
+
+    const r404 = await makeWithFetch(
+      async () =>
+        new Response(
+          JSON.stringify({ message: `Invalid model: mistral-5-flash ${TEST_KEY}` }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } }
+        )
+    ).fetch(makeScanRequest(reqBody), env);
+    expect(r404.status).toBe(400);
+    const r404Json = (await r404.json()) as { error: string };
+    expect(r404Json.error).toContain('(404)');
+    expect(r404Json.error).toContain('Invalid model: mistral-5-flash');
+    expect(r404Json.error).not.toContain(TEST_KEY);
 
     const rBadOutput = await makeWithFetch(
       async () =>

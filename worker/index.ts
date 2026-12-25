@@ -197,8 +197,9 @@ function buildSystemPrompt(tags: string[], today: string | undefined): string {
     'You extract expense entries from photos of receipts (Thai and/or English).',
     'Return ONLY valid JSON matching: {"entries":[{"amount":number,"note":string,"date":"YYYY-MM-DD"|null,"tag":string|null,"currency":string}]}.',
     'Rules:',
-    '- Return one entry per distinct receipt in the photo using the final amount paid (Net Total / ยอดสุทธิ / จำนวนเงิน).',
-    '- Ignore cash tendered (รับเงิน), change (เงินทอน), subtotal, VAT, and reference numbers.',
+    '- Return one entry per distinct receipt in the photo using the final amount paid (Net Total / ยอดสุทธิ / จำนวนเงิน) AFTER all discounts.',
+    '- Account for all discounts (discount / ส่วนลด / คูปอง / coupon / โปรโมชั่น / member discount / points redeemed / แลกคะแนน): use the discounted net total actually paid, not the pre-discount subtotal.',
+    '- Ignore cash tendered (รับเงิน), change (เงินทอน), pre-discount subtotal, VAT breakdown, and reference numbers.',
     '- Do NOT split line items of the same receipt into separate entries.',
     '- If multiple separate receipts appear in the photo, return one entry for each receipt.',
     '- If no receipt is visible or no total can be read, return {"entries":[]}.',
@@ -348,6 +349,50 @@ function isTimeoutError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const name = (err as { name?: unknown }).name;
   return name === 'TimeoutError' || name === 'AbortError';
+}
+
+async function readSafeUpstreamError(
+  response: Response,
+  apiKey: string
+): Promise<string | null> {
+  let raw: string;
+  try {
+    raw = (await response.text()).slice(0, 1024);
+  } catch {
+    return null;
+  }
+  if (!raw.trim()) return null;
+
+  let message: string | null = null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed.message === 'string') {
+      message = parsed.message;
+    } else if (typeof parsed.detail === 'string') {
+      message = parsed.detail;
+    } else if (
+      parsed.error &&
+      typeof parsed.error === 'object' &&
+      typeof (parsed.error as { message?: unknown }).message === 'string'
+    ) {
+      message = (parsed.error as { message: string }).message;
+    } else if (Array.isArray(parsed.detail) && parsed.detail.length > 0) {
+      const first = parsed.detail[0] as { msg?: unknown };
+      if (first && typeof first.msg === 'string') {
+        message = first.msg;
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  if (!message) return null;
+  const scrubbed = stripControlChars(message)
+    .replaceAll(apiKey, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  return scrubbed || null;
 }
 
 export function createWorkerHandler(deps: WorkerDeps = {}) {
@@ -551,9 +596,14 @@ export function createWorkerHandler(deps: WorkerDeps = {}) {
           });
         }
         if (upStatus === 400 || upStatus === 404 || upStatus === 422) {
-          emitLog('scan_error', 400, 'UPSTREAM_BAD_REQUEST');
+          const reason = await readSafeUpstreamError(upstreamResponse, apiKey);
+          emitLog('scan_error', 400, 'UPSTREAM_BAD_REQUEST', {
+            upstreamStatus: upStatus,
+          });
           return jsonResponse(400, {
-            error: 'Mistral rejected the model or image.',
+            error: reason
+              ? `Mistral rejected request (${upStatus}): ${reason}`
+              : `Mistral rejected the model or image (${upStatus}).`,
             code: 'UPSTREAM_BAD_REQUEST',
           });
         }
