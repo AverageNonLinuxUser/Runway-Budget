@@ -43,7 +43,7 @@ export interface ScannedEntryDraft {
   amount: string;
   note: string;
   effectiveDate: string;
-  tag: string;
+  tags: string[];
   account: Account;
   affectsBudget: boolean;
   currency: string;
@@ -334,15 +334,38 @@ export async function compressReceiptImages(
   return { photos, errors };
 }
 
-function matchTagCaseInsensitive(
-  candidate: unknown,
+function matchTagsCaseInsensitive(
+  rawTags: unknown,
+  rawLegacyTag: unknown,
   availableTags: string[]
-): string {
-  if (typeof candidate !== 'string') return '';
-  const cleaned = candidate.trim().toLowerCase();
-  if (!cleaned) return '';
-  const match = availableTags.find((tag) => tag.trim().toLowerCase() === cleaned);
-  return match ?? '';
+): string[] {
+  const candidates: string[] = [];
+  if (Array.isArray(rawTags)) {
+    for (const item of rawTags) {
+      if (typeof item === 'string') candidates.push(item);
+    }
+  } else if (typeof rawTags === 'string') {
+    candidates.push(...rawTags.split(','));
+  }
+  if (typeof rawLegacyTag === 'string') {
+    candidates.push(rawLegacyTag);
+  }
+
+  const lookup = new Map(
+    availableTags.map((tag) => [tag.trim().toLowerCase(), tag])
+  );
+  const matched: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const key = candidate.trim().toLowerCase();
+    if (!key) continue;
+    const canonical = lookup.get(key);
+    if (!canonical || seen.has(key)) continue;
+    seen.add(key);
+    matched.push(canonical);
+    if (matched.length >= 5) break;
+  }
+  return matched;
 }
 
 function normalizeCurrency(candidate: unknown): string {
@@ -415,7 +438,7 @@ export function normalizeScannedEntries(
         ? rec.note.replace(/\s+/g, ' ').trim().slice(0, 80)
         : '';
 
-    const tag = matchTagCaseInsensitive(rec.tag, context.tags);
+    const tags = matchTagsCaseInsensitive(rec.tags, rec.tag, context.tags);
     const currency = normalizeCurrency(rec.currency);
 
     drafts.push({
@@ -425,7 +448,7 @@ export function normalizeScannedEntries(
       amount: String(amount),
       note,
       effectiveDate,
-      tag,
+      tags,
       account: context.defaultAccount,
       affectsBudget: effectiveDate >= context.cycleStartDate,
       currency,

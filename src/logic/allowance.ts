@@ -6,6 +6,35 @@ import {
 
 export const MAX_SAFE_AMOUNT = 1_000_000_000;
 
+export function normalizeTagList(raw: unknown): string[] {
+  const candidates: unknown[] = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? [raw]
+      : [];
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const item of candidates) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.replace(/\s+/g, ' ').trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleaned.push(trimmed);
+  }
+  return cleaned;
+}
+
+export function getTransactionTags(
+  tx: Pick<Transaction, 'tag' | 'tags'>
+): string[] {
+  const combined: unknown[] = [];
+  if (Array.isArray(tx.tags)) combined.push(...tx.tags);
+  if (typeof tx.tag === 'string') combined.push(tx.tag);
+  return normalizeTagList(combined);
+}
+
 export function roundCurrency(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }

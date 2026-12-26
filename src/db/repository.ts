@@ -13,8 +13,10 @@ import {
   computeBalances,
   getLocalDateString,
   getTransactionAccountDeltas,
+  getTransactionTags,
   isValidIsoDate,
   MAX_SAFE_AMOUNT,
+  normalizeTagList,
   roundCurrency,
 } from '../logic/allowance';
 
@@ -35,19 +37,27 @@ function clampSafeAmount(val: number): number {
   return Math.min(MAX_SAFE_AMOUNT, Math.max(0, roundCurrency(val)));
 }
 
-function normalizeTagList(rawTags: string[]): string[] {
-  const seen = new Set<string>();
-  const cleaned: string[] = [];
-  for (const tag of rawTags) {
-    if (typeof tag !== 'string') continue;
-    const trimmed = tag.replace(/\s+/g, ' ').trim();
-    if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    cleaned.push(trimmed);
+function resolveTxTags(
+  data: Pick<Transaction, 'type' | 'tag' | 'tags'>
+): string[] | undefined {
+  if (data.type === 'transfer') return undefined;
+  const cleaned = getTransactionTags(data);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function canonicalizeTransaction(tx: Transaction): Transaction {
+  const next: Transaction = { ...tx };
+  const resolvedTags = resolveTxTags(tx);
+  if (resolvedTags) {
+    next.tags = resolvedTags;
+  } else {
+    delete next.tags;
   }
-  return cleaned;
+  delete next.tag;
+  if (next.type !== 'transfer') delete next.toAccount;
+  if (!next.note?.trim()) delete next.note;
+  else next.note = next.note.trim();
+  return next;
 }
 
 function assertValidTransactionFields(
@@ -106,12 +116,9 @@ function buildUpdatedTransaction(
   if (updates.affectsBudget !== undefined) {
     next.affectsBudget = updates.affectsBudget;
   }
-  const cleanedTag =
-    !isTransfer && typeof updates.tag === 'string' && updates.tag.trim()
-      ? updates.tag.trim()
-      : undefined;
-  if (cleanedTag) {
-    next.tag = cleanedTag;
+  const resolvedTags = resolveTxTags(updates);
+  if (resolvedTags) {
+    next.tags = resolvedTags;
   }
   const cleanedNote =
     typeof updates.note === 'string' && updates.note.trim()
@@ -225,16 +232,13 @@ export async function addTransaction(
     });
 
     const id = crypto.randomUUID();
-    const newTx: Transaction = {
+    const newTx = canonicalizeTransaction({
       ...data,
       amount: normalizedAmount,
       id,
       cycleId: cycle.id,
       createdAt: Date.now(),
-    };
-    if (newTx.type !== 'transfer') delete newTx.toAccount;
-    if (newTx.type === 'transfer' || !newTx.tag?.trim()) delete newTx.tag;
-    if (!newTx.note?.trim()) delete newTx.note;
+    });
     assertValidResultingBalances(cycle, existingTxs, [...existingTxs, newTx]);
 
     await db.transactions.add(newTx);
@@ -261,17 +265,13 @@ export async function addTransactions(
     const baseCreatedAt = Date.now();
     const newTxs: Transaction[] = entries.map((entry, idx) => {
       const normalizedAmount = assertValidTransactionFields(entry);
-      const tx: Transaction = {
+      return canonicalizeTransaction({
         ...entry,
         amount: normalizedAmount,
         id: crypto.randomUUID(),
         cycleId: cycle.id,
         createdAt: baseCreatedAt + idx,
-      };
-      if (tx.type !== 'transfer') delete tx.toAccount;
-      if (tx.type === 'transfer' || !tx.tag?.trim()) delete tx.tag;
-      if (!tx.note?.trim()) delete tx.note;
-      return tx;
+      });
     });
 
     assertValidResultingBalances(cycle, existingTxs, [...existingTxs, ...newTxs]);
@@ -360,7 +360,7 @@ async function applySyncGroupDelta(
       amount: newCash,
       account: 'on_hand',
       affectsBudget,
-      tag: 'Balance Sync',
+      tags: ['Balance Sync'],
       effectiveDate,
       createdAt,
       syncGroupId,
@@ -384,7 +384,7 @@ async function applySyncGroupDelta(
       amount: newBank,
       account: 'bank',
       affectsBudget,
-      tag: 'Balance Sync',
+      tags: ['Balance Sync'],
       effectiveDate,
       createdAt,
       syncGroupId,
@@ -548,10 +548,10 @@ export async function restoreTransaction(
   await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
     const existing = await db.transactions.get(tx.id);
     const normalizedAmount = roundCurrency(tx.amount);
-    const normalizedTx: Transaction = {
+    const normalizedTx = canonicalizeTransaction({
       ...tx,
       amount: normalizedAmount,
-    };
+    });
 
     if (normalizedTx.type === 'sync_adjustment' && normalizedTx.syncGroupId) {
       await db.transactions.put(normalizedTx);
@@ -663,7 +663,7 @@ export async function syncActualBalances(
         amount: diffOnHand,
         account: 'on_hand',
         affectsBudget: deductMissingFromBudget,
-        tag: 'Balance Sync',
+        tags: ['Balance Sync'],
         effectiveDate,
         createdAt,
         syncGroupId,
@@ -679,7 +679,7 @@ export async function syncActualBalances(
         amount: diffBank,
         account: 'bank',
         affectsBudget: deductMissingFromBudget,
-        tag: 'Balance Sync',
+        tags: ['Balance Sync'],
         effectiveDate,
         createdAt,
         syncGroupId,
@@ -795,14 +795,16 @@ export async function attributeSyncDiscrepancy(
     );
 
     createdTxId = crypto.randomUUID();
-    await db.transactions.add({
-      ...data,
-      amount: normalizedAmount,
-      id: createdTxId,
-      cycleId: cycle.id,
-      createdAt: Date.now(),
-      attributedFromSyncGroupId: syncGroupId,
-    });
+    await db.transactions.add(
+      canonicalizeTransaction({
+        ...data,
+        amount: normalizedAmount,
+        id: createdTxId,
+        cycleId: cycle.id,
+        createdAt: Date.now(),
+        attributedFromSyncGroupId: syncGroupId,
+      })
+    );
 
     await refreshTodaySnapshot(cycle);
   });
@@ -943,7 +945,7 @@ export async function exportBackupJSON(): Promise<string> {
   ]);
   return JSON.stringify(
     {
-      version: 3,
+      version: 4,
       exportedAt: new Date().toISOString(),
       cycles,
       transactions,
@@ -1130,8 +1132,20 @@ function validateAndNormalizeBackup(parsed: unknown): {
       throw new Error('Invalid transaction attributedFromSyncGroupId.');
     }
 
+    if (
+      t.tags !== undefined &&
+      (!Array.isArray(t.tags) || !t.tags.every((item) => typeof item === 'string'))
+    ) {
+      throw new Error('Invalid transaction tags.');
+    }
+    const resolvedTags = resolveTxTags({
+      type: txType,
+      tags: Array.isArray(t.tags) ? (t.tags as string[]) : undefined,
+      tag: typeof t.tag === 'string' ? t.tag : undefined,
+    });
+
     txIds.add(t.id);
-    return {
+    const normalizedTx: Transaction = {
       id: t.id,
       cycleId: t.cycleId,
       type: txType,
@@ -1142,8 +1156,7 @@ function validateAndNormalizeBackup(parsed: unknown): {
         typeof t.affectsBudget === 'boolean'
           ? t.affectsBudget
           : txType === 'spend',
-      tag: typeof t.tag === 'string' && t.tag.trim() ? t.tag : undefined,
-      note: typeof t.note === 'string' && t.note.trim() ? t.note : undefined,
+      note: typeof t.note === 'string' && t.note.trim() ? t.note.trim() : undefined,
       effectiveDate: t.effectiveDate,
       createdAt: t.createdAt,
       syncGroupId:
@@ -1155,6 +1168,17 @@ function validateAndNormalizeBackup(parsed: unknown): {
           ? t.attributedFromSyncGroupId.trim()
           : undefined,
     };
+    if (resolvedTags) {
+      normalizedTx.tags = resolvedTags;
+    }
+    if (normalizedTx.type !== 'transfer') delete normalizedTx.toAccount;
+    if (!normalizedTx.note) delete normalizedTx.note;
+    if (!normalizedTx.syncGroupId) delete normalizedTx.syncGroupId;
+    if (normalizedTx.syncResolved === undefined) delete normalizedTx.syncResolved;
+    if (!normalizedTx.attributedFromSyncGroupId) {
+      delete normalizedTx.attributedFromSyncGroupId;
+    }
+    return normalizedTx;
   });
 
   const snapDates = new Set<string>();

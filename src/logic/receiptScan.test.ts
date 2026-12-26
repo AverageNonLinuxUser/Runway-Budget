@@ -69,18 +69,19 @@ describe('receiptScan logic', () => {
           amount: '฿1,250.50',
           note: 'Lotus',
           date: '2569-12-20',
-          tag: 'Food',
+          tags: ['Food', 'Misc'],
           currency: 'THB',
         },
         {
           amount: 'THB 89.00',
           note: 'Cafe',
           date: '2569-12-26',
+          tag: 'coffee',
         },
       ],
       {
         sourcePhotoId: 'p-be',
-        tags: ['Food', 'Coffee'],
+        tags: ['Food', 'Coffee', 'Misc'],
         today: '2026-12-26',
         cycleStartDate: '2026-12-01',
         defaultAccount: 'on_hand',
@@ -90,10 +91,12 @@ describe('receiptScan logic', () => {
     expect(entries[0]).toMatchObject({
       amount: '1250.5',
       effectiveDate: '2026-12-20',
+      tags: ['Food', 'Misc'],
     });
     expect(entries[1]).toMatchObject({
       amount: '89',
       effectiveDate: '2026-12-26',
+      tags: ['Coffee'],
     });
   });
 
@@ -104,14 +107,14 @@ describe('receiptScan logic', () => {
           amount: 120.456,
           note: '  7-Eleven   Bento  ',
           date: '2026-12-20',
-          tag: 'food',
+          tags: ['food', 'COFFEE', 'Food', 'Unknown'],
           currency: 'thb',
         },
         {
           amount: '1,500.50',
           note: 'x'.repeat(100),
           date: '2026-02-30', // impossible calendar date
-          tag: 'Unknown',
+          tags: ['Unknown'],
           currency: 'usd',
         },
         {
@@ -147,7 +150,7 @@ describe('receiptScan logic', () => {
       amount: '120.46',
       note: '7-Eleven Bento',
       effectiveDate: '2026-12-20',
-      tag: 'Food',
+      tags: ['Food', 'Coffee'],
       currency: 'THB',
       account: 'on_hand',
       affectsBudget: true,
@@ -156,14 +159,14 @@ describe('receiptScan logic', () => {
       amount: '1500.5',
       note: 'x'.repeat(80),
       effectiveDate: '2026-12-25',
-      tag: '',
+      tags: [],
       currency: 'USD',
       affectsBudget: true,
     });
     expect(entries[2]).toMatchObject({
       amount: '80',
       effectiveDate: '2026-11-28',
-      tag: 'Coffee',
+      tags: ['Coffee'],
       affectsBudget: false, // pre-cycle default
     });
     expect(entries[3]).toMatchObject({
@@ -192,7 +195,7 @@ describe('receiptScan logic', () => {
         amount: '300',
         note: 'Lunch',
         effectiveDate: '2026-12-25',
-        tag: 'Food',
+        tags: ['Food'],
         account: 'on_hand',
         affectsBudget: true,
         currency: 'THB',
@@ -204,7 +207,7 @@ describe('receiptScan logic', () => {
         amount: '250',
         note: 'Dinner',
         effectiveDate: '2026-12-25',
-        tag: 'Food',
+        tags: ['Food'],
         account: 'on_hand',
         affectsBudget: true,
         currency: 'THB',
@@ -216,7 +219,7 @@ describe('receiptScan logic', () => {
         amount: '9999',
         note: 'Rejected',
         effectiveDate: '2026-12-25',
-        tag: '',
+        tags: [],
         account: 'bank',
         affectsBudget: true,
         currency: 'THB',

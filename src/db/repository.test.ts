@@ -563,8 +563,10 @@ describe('repository integration', () => {
     expect(updated?.toAccount).toBeUndefined();
     expect(updated?.note).toBeUndefined();
     expect(updated?.tag).toBeUndefined();
+    expect(updated?.tags).toBeUndefined();
     expect('toAccount' in (updated ?? {})).toBe(false);
     expect('note' in (updated ?? {})).toBe(false);
+    expect('tags' in (updated ?? {})).toBe(false);
 
     // Deduplicate tags case-insensitively while preserving first spelling
     await saveSettings(['Food', '  food  ', 'BTS', 'bts', ''], 'on_hand');
@@ -614,5 +616,137 @@ describe('repository integration', () => {
         })
       )
     ).rejects.toThrow(/destination account/i);
+  });
+
+  it('supports multi-tag transactions, updates, attribution, v4 backups, and legacy tag migration', async () => {
+    const cycle = await seedActiveCycle();
+
+    // 1. Add multi-tag entry with duplicate/whitespace tags
+    const multiId = await addTransaction(cycle, {
+      type: 'spend',
+      amount: 120,
+      account: 'on_hand',
+      affectsBudget: true,
+      tags: [' Food ', 'Coffee', 'food', ''],
+      note: 'Brunch',
+      effectiveDate: '2026-12-05',
+    });
+    const savedMulti = await db.transactions.get(multiId);
+    expect(savedMulti?.tags).toEqual(['Food', 'Coffee']);
+    expect('tag' in (savedMulti ?? {})).toBe(false);
+
+    // 2. Legacy single tag caller input normalizes to tags array
+    const legacyId = await addTransaction(cycle, {
+      type: 'spend',
+      amount: 45,
+      account: 'bank',
+      affectsBudget: true,
+      tag: 'Transit',
+      effectiveDate: '2026-12-05',
+    });
+    const savedLegacy = await db.transactions.get(legacyId);
+    expect(savedLegacy?.tags).toEqual(['Transit']);
+    expect('tag' in (savedLegacy ?? {})).toBe(false);
+
+    // 3. Update adds/removes tags, then clears them, then transfer removes tags
+    await updateTransaction(cycle, multiId, {
+      type: 'spend',
+      amount: 120,
+      account: 'on_hand',
+      affectsBudget: true,
+      tags: ['Coffee', 'Misc'],
+      note: 'Brunch',
+      effectiveDate: '2026-12-05',
+    });
+    expect((await db.transactions.get(multiId))?.tags).toEqual(['Coffee', 'Misc']);
+
+    await updateTransaction(cycle, multiId, {
+      type: 'spend',
+      amount: 120,
+      account: 'on_hand',
+      affectsBudget: true,
+      tags: [],
+      effectiveDate: '2026-12-05',
+    });
+    const cleared = await db.transactions.get(multiId);
+    expect(cleared?.tags).toBeUndefined();
+    expect('tags' in (cleared ?? {})).toBe(false);
+
+    await updateTransaction(cycle, legacyId, {
+      type: 'transfer',
+      amount: 45,
+      account: 'bank',
+      toAccount: 'on_hand',
+      affectsBudget: false,
+      tags: ['ShouldBeDropped'],
+      effectiveDate: '2026-12-05',
+    });
+    expect((await db.transactions.get(legacyId))?.tags).toBeUndefined();
+
+    // 4. Attribute discrepancy preserves multiple tags
+    const groupId = (await syncActualBalances(cycle, 300, 4955, true))!;
+    const attr = await attributeSyncDiscrepancy(cycle, groupId, {
+      type: 'spend',
+      amount: 80,
+      account: 'on_hand',
+      affectsBudget: true,
+      tags: ['Food', 'Misc'],
+      effectiveDate: '2026-12-05',
+    });
+    expect((await db.transactions.get(attr.txId))?.tags).toEqual(['Food', 'Misc']);
+
+    // 5. v4 backup round-trip preserves tags array
+    const backupV4 = await exportBackupJSON();
+    expect(JSON.parse(backupV4).version).toBe(4);
+    await factoryResetAllData();
+    await importBackupJSON(backupV4);
+    expect((await db.transactions.get(attr.txId))?.tags).toEqual(['Food', 'Misc']);
+
+    // 6. Legacy v3 backup with single tag migrates to tags array
+    await importBackupJSON(
+      JSON.stringify({
+        version: 3,
+        cycles: [cycle],
+        transactions: [
+          {
+            id: 'legacy-v3-tx',
+            cycleId: cycle.id,
+            type: 'spend',
+            amount: 99,
+            account: 'on_hand',
+            affectsBudget: true,
+            tag: 'Food',
+            effectiveDate: '2026-12-05',
+            createdAt: 1000,
+          },
+        ],
+      })
+    );
+    const migrated = await db.transactions.get('legacy-v3-tx');
+    expect(migrated?.tags).toEqual(['Food']);
+    expect('tag' in (migrated ?? {})).toBe(false);
+
+    // 7. Rejects invalid non-array tags in backup
+    await expect(
+      importBackupJSON(
+        JSON.stringify({
+          version: 4,
+          cycles: [cycle],
+          transactions: [
+            {
+              id: 'bad-tags-tx',
+              cycleId: cycle.id,
+              type: 'spend',
+              amount: 99,
+              account: 'on_hand',
+              affectsBudget: true,
+              tags: 'Food',
+              effectiveDate: '2026-12-05',
+              createdAt: 1000,
+            },
+          ],
+        })
+      )
+    ).rejects.toThrow(/Invalid transaction tags/i);
   });
 });

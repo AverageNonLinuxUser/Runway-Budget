@@ -199,7 +199,7 @@ describe('worker /api/scan-receipt', () => {
             {
               message: {
                 content:
-                  '```json\n{"entries":[{"amount":145,"note":"Pad Thai","date":"2026-12-25","tag":"Food","currency":"THB"}]}\n```',
+                  '```json\n{"entries":[{"amount":145,"note":"Pad Thai","date":"2026-12-25","tags":["Food"],"currency":"THB"}]}\n```',
               },
             },
           ],
@@ -313,7 +313,7 @@ describe('worker /api/scan-receipt', () => {
               amount: 55,
               note: 'Tea',
               date: '2026-12-25',
-              tag: 'Coffee',
+              tags: ['Coffee', 'Food'],
               currency: 'THB',
             }),
           },
@@ -321,7 +321,11 @@ describe('worker /api/scan-receipt', () => {
       ],
     });
     expect(singleObj.status).toBe(200);
-    expect(((await singleObj.json()) as { entries: unknown[] }).entries).toHaveLength(1);
+    const singleJson = (await singleObj.json()) as {
+      entries: Array<{ tags?: string[] }>;
+    };
+    expect(singleJson.entries).toHaveLength(1);
+    expect(singleJson.entries[0].tags).toEqual(['Coffee', 'Food']);
 
     const bareArray = await runWith({
       choices: [
@@ -339,7 +343,11 @@ describe('worker /api/scan-receipt', () => {
       ],
     });
     expect(bareArray.status).toBe(200);
-    expect(((await bareArray.json()) as { entries: unknown[] }).entries).toHaveLength(1);
+    const bareJson = (await bareArray.json()) as {
+      entries: Array<{ tag?: string }>;
+    };
+    expect(bareJson.entries).toHaveLength(1);
+    expect(bareJson.entries[0].tag).toBe('Transit');
 
     const altKey = await runWith({
       choices: [

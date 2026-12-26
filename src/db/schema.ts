@@ -22,7 +22,8 @@ export interface Transaction {
   account: Account;
   toAccount?: Account;
   affectsBudget?: boolean; // Defaults to true for 'spend' (false optional for pre-cycle spends); optional for 'income' & 'sync_adjustment'
-  tag?: string;
+  tag?: string;            // Legacy single-tag field migrated to tags
+  tags?: string[];         // Canonical multi-tag list (omitted when empty or on transfer)
   note?: string;
   effectiveDate: string;   // YYYY-MM-DD
   createdAt: number;
@@ -78,6 +79,46 @@ class RunwayDB extends Dexie {
       dailySnapshots: 'date, cycleId',
       settings: 'id',
     });
+    this.version(4)
+      .stores({
+        cycles: 'id, status',
+        transactions:
+          'id, cycleId, effectiveDate, createdAt, syncGroupId, attributedFromSyncGroupId',
+        dailySnapshots: 'date, cycleId',
+        settings: 'id',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('transactions')
+          .toCollection()
+          .modify((row: Transaction) => {
+            if (row.type === 'transfer') {
+              delete row.tags;
+              delete row.tag;
+              return;
+            }
+            const seen = new Set<string>();
+            const merged: string[] = [];
+            const candidates: unknown[] = [];
+            if (Array.isArray(row.tags)) candidates.push(...row.tags);
+            if (typeof row.tag === 'string') candidates.push(row.tag);
+            for (const item of candidates) {
+              if (typeof item !== 'string') continue;
+              const cleaned = item.replace(/\s+/g, ' ').trim();
+              if (!cleaned) continue;
+              const key = cleaned.toLowerCase();
+              if (seen.has(key)) continue;
+              seen.add(key);
+              merged.push(cleaned);
+            }
+            if (merged.length > 0) {
+              row.tags = merged;
+            } else {
+              delete row.tags;
+            }
+            delete row.tag;
+          });
+      });
   }
 }
 

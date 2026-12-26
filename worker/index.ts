@@ -232,15 +232,15 @@ async function readBodyWithLimit(
 function buildSystemPrompt(tags: string[], today: string | undefined): string {
   const tagInstruction =
     tags.length > 0
-      ? `Choose "tag" strictly from this list when one fits, otherwise omit or set null: ${JSON.stringify(tags)}.`
-      : 'Set "tag" to null.';
+      ? `Choose "tags" as an array of 0 to 3 matching tags strictly from this list when they fit, otherwise []: ${JSON.stringify(tags)}.`
+      : 'Set "tags" to [].';
   const dateInstruction = today
     ? `Today is ${today}. If the receipt shows no readable date, omit "date" or set null.`
     : 'If the receipt shows no readable date, omit "date" or set null.';
 
   return [
     'You extract expense entries from photos of receipts (Thai and/or English).',
-    'Return ONLY valid JSON matching: {"entries":[{"amount":number,"note":string,"date":"YYYY-MM-DD"|null,"tag":string|null,"currency":string}]}.',
+    'Return ONLY valid JSON matching: {"entries":[{"amount":number,"note":string,"date":"YYYY-MM-DD"|null,"tags":string[],"currency":string}]}.',
     'Rules:',
     '- Return one entry per distinct receipt in the photo using the final amount paid (Net Total / ยอดสุทธิ / จำนวนเงิน) AFTER all discounts.',
     '- Account for all discounts (discount / ส่วนลด / คูปอง / coupon / โปรโมชั่น / member discount / points redeemed / แลกคะแนน): use the discounted net total actually paid, not the pre-discount subtotal.',
@@ -273,10 +273,10 @@ const RECEIPT_RESPONSE_FORMAT = {
               amount: { type: 'number' },
               note: { type: 'string' },
               date: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-              tag: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              tags: { type: 'array', items: { type: 'string' } },
               currency: { type: 'string' },
             },
-            required: ['amount', 'note', 'date', 'tag', 'currency'],
+            required: ['amount', 'note', 'date', 'tags', 'currency'],
             additionalProperties: false,
           },
         },
@@ -363,7 +363,8 @@ function sanitizeParsedEntries(items: unknown[]): unknown[] {
       amount: rec.amount,
       note: rec.note,
       date: rec.date,
-      tag: rec.tag,
+      tags: rec.tags,
+      ...(rec.tag !== undefined ? { tag: rec.tag } : {}),
       currency: rec.currency,
     };
   });

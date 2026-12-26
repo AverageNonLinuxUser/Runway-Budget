@@ -319,7 +319,7 @@ export function ScanReceiptsView({
         account: d.account,
         affectsBudget:
           d.effectiveDate < cycle.startDate ? d.affectsBudget : true,
-        tag: d.tag || undefined,
+        tags: d.tags.length > 0 ? d.tags : undefined,
         note: d.note.trim() || undefined,
         effectiveDate: d.effectiveDate,
       }));
@@ -826,23 +826,35 @@ export function ScanReceiptsView({
                 </div>
 
                 {/* Row 4: Tags */}
-                <div className="flex gap-1.5 overflow-x-auto pb-0.5">
-                  {settings.tags.map((t) => (
-                    <button
-                      type="button"
-                      key={t}
-                      onClick={() =>
-                        updateDraft(draft.id, { tag: draft.tag === t ? '' : t })
-                      }
-                      className={`px-2.5 py-1 rounded-full text-[11px] font-medium shrink-0 ${
-                        draft.tag === t
-                          ? 'bg-emerald-500 text-slate-950'
-                          : 'bg-slate-800 text-slate-300'
-                      }`}
-                    >
-                      {t}
-                    </button>
-                  ))}
+                <div className="flex flex-wrap gap-1.5">
+                  {settings.tags.map((t) => {
+                    const isSelected = draft.tags.some(
+                      (s) => s.toLowerCase() === t.toLowerCase()
+                    );
+                    return (
+                      <button
+                        type="button"
+                        key={t}
+                        aria-pressed={isSelected}
+                        onClick={() =>
+                          updateDraft(draft.id, {
+                            tags: isSelected
+                              ? draft.tags.filter(
+                                  (s) => s.toLowerCase() !== t.toLowerCase()
+                                )
+                              : [...draft.tags, t],
+                          })
+                        }
+                        className={`btn-press px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+                          isSelected
+                            ? 'bg-emerald-500 border-emerald-500 text-slate-950 font-semibold'
+                            : 'bg-slate-800 border-slate-700/80 text-slate-300'
+                        }`}
+                      >
+                        {t}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {isPreCycle && draft.included && (

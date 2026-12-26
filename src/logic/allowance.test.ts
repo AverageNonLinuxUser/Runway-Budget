@@ -8,7 +8,9 @@ import {
   deriveSyncDiscrepancyGroups,
   getLocalDateString,
   getTransactionAccountDeltas,
+  getTransactionTags,
   isValidIsoDate,
+  normalizeTagList,
   offsetIsoDate,
   roundCurrency,
 } from './allowance';
@@ -357,6 +359,33 @@ describe('allowance logic', () => {
           amount: 500,
         })
       ).toEqual({ cashDelta: 500, bankDelta: -500 });
+    });
+  });
+
+  describe('normalizeTagList & getTransactionTags', () => {
+    it('normalizes arrays and legacy single tag with case-insensitive deduplication', () => {
+      expect(normalizeTagList([' Food ', 'coffee', 'FOOD', '', '  Milk  Tea '])).toEqual([
+        'Food',
+        'coffee',
+        'Milk Tea',
+      ]);
+      expect(normalizeTagList('  Transit ')).toEqual(['Transit']);
+      expect(normalizeTagList(undefined)).toEqual([]);
+      expect(normalizeTagList([null, 42, '   '])).toEqual([]);
+
+      expect(getTransactionTags({ tags: ['Food', 'Coffee'] })).toEqual([
+        'Food',
+        'Coffee',
+      ]);
+      expect(getTransactionTags({ tag: 'Food' })).toEqual(['Food']);
+      expect(
+        getTransactionTags({ tags: ['Food', 'Transit'], tag: 'food' })
+      ).toEqual(['Food', 'Transit']);
+      expect(getTransactionTags({ tags: ['Coffee'], tag: 'Food' })).toEqual([
+        'Coffee',
+        'Food',
+      ]);
+      expect(getTransactionTags({})).toEqual([]);
     });
   });
 

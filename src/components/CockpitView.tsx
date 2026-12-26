@@ -13,6 +13,7 @@ import {
   computeBalances,
   daysBetweenInclusive,
   deriveSyncDiscrepancyGroups,
+  getTransactionTags,
   offsetIsoDate,
   roundCurrency,
 } from '../logic/allowance';
@@ -52,6 +53,7 @@ export function CockpitView({
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<ActivityFilter>('all');
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
   const lastTapRef = useRef<{ id: string; time: number } | null>(null);
 
   const yesterday = offsetIsoDate(today, -1);
@@ -137,17 +139,42 @@ export function CockpitView({
     }
   };
 
+  const usedTags = useMemo(() => {
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const tx of transactions) {
+      if (tx.type === 'sync_adjustment') continue;
+      for (const t of getTransactionTags(tx)) {
+        const key = t.toLowerCase();
+        const curr = counts.get(key);
+        if (curr) curr.count += 1;
+        else counts.set(key, { label: t, count: 1 });
+      }
+    }
+    return Array.from(counts.values())
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+      .map((entry) => entry.label);
+  }, [transactions]);
+
   const normalizedQuery = searchQuery.trim().toLowerCase();
-  const isFiltered = normalizedQuery.length > 0 || typeFilter !== 'all';
+  const isFiltered =
+    normalizedQuery.length > 0 || typeFilter !== 'all' || tagFilter !== null;
 
   const filteredTransactions = useMemo(() => {
     if (!isFiltered) return transactions;
+    const tagFilterKey = tagFilter ? tagFilter.toLowerCase() : null;
     return transactions.filter((tx) => {
       if (typeFilter !== 'all' && tx.type !== typeFilter) return false;
+      const txTags = getTransactionTags(tx);
+      if (
+        tagFilterKey &&
+        !txTags.some((t) => t.toLowerCase() === tagFilterKey)
+      ) {
+        return false;
+      }
       if (!normalizedQuery) return true;
       const haystack = [
         tx.note ?? '',
-        tx.tag ?? '',
+        txTags.join(' '),
         tx.type.replace('_', ' '),
         String(Math.abs(tx.amount)),
         tx.account === 'on_hand' ? 'cash on-hand' : 'bank',
@@ -157,7 +184,7 @@ export function CockpitView({
         .toLowerCase();
       return haystack.includes(normalizedQuery);
     });
-  }, [transactions, isFiltered, typeFilter, normalizedQuery]);
+  }, [transactions, isFiltered, typeFilter, tagFilter, normalizedQuery]);
 
   const filteredNetTotal = useMemo(() => {
     if (!isFiltered) return 0;
@@ -397,6 +424,36 @@ export function CockpitView({
                     {chip.label}
                   </button>
                 ))}
+                {usedTags.length > 0 && (
+                  <>
+                    <span
+                      aria-hidden="true"
+                      className="w-px h-4 bg-slate-800 shrink-0 mx-0.5"
+                    />
+                    {usedTags.map((t) => {
+                      const active =
+                        tagFilter !== null &&
+                        tagFilter.toLowerCase() === t.toLowerCase();
+                      return (
+                        <button
+                          type="button"
+                          key={t}
+                          onClick={() => {
+                            setTagFilter(active ? null : t);
+                            setVisibleCount(PAGE_SIZE);
+                          }}
+                          className={`btn-press px-2.5 py-1 rounded-full text-[11px] font-medium shrink-0 border ${
+                            active
+                              ? 'bg-emerald-500 border-emerald-500 text-slate-950 font-semibold'
+                              : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {t}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -415,6 +472,7 @@ export function CockpitView({
                 onClick={() => {
                   setSearchQuery('');
                   setTypeFilter('all');
+                  setTagFilter(null);
                 }}
                 className="btn-press text-xs font-semibold text-emerald-400 hover:text-emerald-300"
               >
@@ -437,8 +495,16 @@ export function CockpitView({
                   : tx.type === 'transfer'
                     ? '⇄ '
                     : '+';
+                const txTags = getTransactionTags(tx);
                 const displayTitle =
-                  tx.note || tx.tag || tx.type.replace('_', ' ');
+                  tx.note ||
+                  (txTags.length > 0
+                    ? txTags.join(' · ')
+                    : tx.type.replace('_', ' '));
+                const showTagPills =
+                  Boolean(tx.note) &&
+                  txTags.length > 0 &&
+                  tx.type !== 'sync_adjustment';
                 const accountSummary =
                   tx.type === 'transfer' && tx.toAccount
                     ? `${tx.account === 'on_hand' ? 'Cash' : 'Bank'} → ${tx.toAccount === 'on_hand' ? 'Cash' : 'Bank'}`
@@ -466,11 +532,22 @@ export function CockpitView({
                         </p>
                         <p className="text-xs text-slate-400 truncate">
                           {formatDateBadge(tx.effectiveDate)} • {accountSummary}
-                          {tx.note && tx.tag ? ` • ${tx.tag}` : ''}
                           {tx.type === 'spend' && tx.affectsBudget === false
                             ? ' • Balance only'
                             : ''}
                         </p>
+                        {showTagPills && (
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {txTags.map((t) => (
+                              <span
+                                key={t}
+                                className="px-1.5 py-0.5 rounded-md bg-slate-800/90 text-[10px] font-medium text-slate-300"
+                              >
+                                {t}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                       <span
                         className={`font-semibold tabular-nums shrink-0 ${amountColor}`}

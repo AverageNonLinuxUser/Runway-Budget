@@ -4,6 +4,7 @@ import {
   computeSyncBudgetDeduction,
   daysBetweenInclusive,
   getLocalDateString,
+  getTransactionTags,
   offsetIsoDate,
   roundCurrency,
 } from '../logic/allowance';
@@ -80,10 +81,18 @@ export function StatsView({
     const byTag: Record<string, number> = {};
     let cashSpent = 0;
     let bankSpent = 0;
+    let hasMultiTagSpends = false;
 
     for (const tx of spendTxs) {
-      const label = tx.tag || 'Untagged';
-      byTag[label] = roundCurrency((byTag[label] || 0) + tx.amount);
+      const txTags = getTransactionTags(tx);
+      if (txTags.length > 1) hasMultiTagSpends = true;
+      if (txTags.length === 0) {
+        byTag['Untagged'] = roundCurrency((byTag['Untagged'] || 0) + tx.amount);
+      } else {
+        for (const label of txTags) {
+          byTag[label] = roundCurrency((byTag[label] || 0) + tx.amount);
+        }
+      }
       if (tx.account === 'on_hand') {
         cashSpent = roundCurrency(cashSpent + tx.amount);
       } else {
@@ -129,6 +138,7 @@ export function StatsView({
       daysElapsed,
       totalDays,
       sortedTags,
+      hasMultiTagSpends,
       cashSpent,
       bankSpent,
       last7Days,
@@ -294,9 +304,16 @@ export function StatsView({
 
       {/* 3. Spending by Category */}
       <section className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-3">
-        <h2 className="text-xs uppercase tracking-wider text-slate-400">
-          By Category
-        </h2>
+        <div>
+          <h2 className="text-xs uppercase tracking-wider text-slate-400">
+            By Category
+          </h2>
+          {stats.hasMultiTagSpends && (
+            <p className="text-[11px] text-slate-500 mt-1">
+              Entries with multiple tags count toward each tag.
+            </p>
+          )}
+        </div>
 
         {stats.sortedTags.length === 0 ? (
           <p className="text-xs text-slate-500 py-2">No expenses logged yet.</p>
@@ -305,7 +322,7 @@ export function StatsView({
             {stats.sortedTags.map(([label, amount]) => {
               const pct =
                 stats.totalBudgetUsed > 0
-                  ? Math.round((amount / stats.totalBudgetUsed) * 100)
+                  ? Math.min(100, Math.round((amount / stats.totalBudgetUsed) * 100))
                   : 0;
               return (
                 <div key={label}>

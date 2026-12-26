@@ -80,7 +80,16 @@ export function AttributeDiscrepancyModal({
   const [amount, setAmount] = useState('');
   const [note, setNote] = useState('');
   const [effectiveDate, setEffectiveDate] = useState(group.effectiveDate);
-  const [tag, setTag] = useState('');
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+
+  const toggleTag = (target: string) => {
+    const key = target.trim().toLowerCase();
+    setSelectedTags((prev) =>
+      prev.some((t) => t.toLowerCase() === key)
+        ? prev.filter((t) => t.toLowerCase() !== key)
+        : [...prev, target]
+    );
+  };
   const [incomeAffectsBudget, setIncomeAffectsBudget] = useState(false);
   const [preCycleSpendAffectsBudget, setPreCycleSpendAffectsBudget] =
     useState(false);
@@ -223,7 +232,12 @@ export function AttributeDiscrepancyModal({
               : txType === 'income'
                 ? incomeAffectsBudget
                 : false,
-          tag: txType === 'transfer' ? undefined : tag || undefined,
+          tags:
+            txType === 'transfer'
+              ? undefined
+              : selectedTags.length > 0
+                ? selectedTags
+                : undefined,
           note: note.trim() || undefined,
           effectiveDate,
         }
@@ -249,7 +263,7 @@ export function AttributeDiscrepancyModal({
       setAccount(nextDefaults.account);
       setAmount('');
       setNote('');
-      setTag('');
+      setSelectedTags([]);
       setConfirmWiden(false);
     } catch (err) {
       reportError(
@@ -500,22 +514,47 @@ export function AttributeDiscrepancyModal({
           </label>
         )}
 
-        {txType !== 'transfer' && (
-          <div className="flex gap-2 overflow-x-auto pb-1">
-            {settings.tags.map((t) => (
-              <button
-                type="button"
-                key={t}
-                onClick={() => setTag(tag === t ? '' : t)}
-                className={`px-3 py-1.5 rounded-full text-xs font-medium shrink-0 ${
-                  tag === t
-                    ? 'bg-emerald-500 text-slate-950'
-                    : 'bg-slate-800 text-slate-300'
-                }`}
-              >
-                {t}
-              </button>
-            ))}
+        {txType !== 'transfer' && settings.tags.length > 0 && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between px-0.5">
+              <span className="text-[11px] font-medium text-slate-400">
+                Tags
+                {selectedTags.length > 0
+                  ? ` (${selectedTags.length} selected)`
+                  : ''}
+              </span>
+              {selectedTags.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedTags([])}
+                  className="btn-press text-[11px] font-semibold text-slate-400 hover:text-slate-200"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {settings.tags.map((t) => {
+                const isSelected = selectedTags.some(
+                  (s) => s.toLowerCase() === t.toLowerCase()
+                );
+                return (
+                  <button
+                    type="button"
+                    key={t}
+                    onClick={() => toggleTag(t)}
+                    aria-pressed={isSelected}
+                    className={`btn-press px-3 py-1.5 rounded-full text-xs font-medium border ${
+                      isSelected
+                        ? 'bg-emerald-500 border-emerald-500 text-slate-950 font-semibold'
+                        : 'bg-slate-800 border-slate-700/80 text-slate-300'
+                    }`}
+                  >
+                    {t}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
