@@ -1,6 +1,10 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { startNewCycle } from '../db/repository';
-import { getLocalDateString, roundCurrency } from '../logic/allowance';
+import {
+  getLocalDateString,
+  offsetIsoDate,
+  roundCurrency,
+} from '../logic/allowance';
 
 interface OnboardingViewProps {
   today: string;
@@ -12,10 +16,15 @@ export function OnboardingView({ today, onNotify }: OnboardingViewProps) {
   const [initCash, setInitCash] = useState('500');
   const [initBank, setInitBank] = useState('10000');
   const [startDate, setStartDate] = useState(today);
-  const [endDate, setEndDate] = useState(() => getLocalDateString(14));
+  const [endDate, setEndDate] = useState(() => offsetIsoDate(today, 14));
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   const handleStartCycle = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setIsSubmitting(true);
     try {
       const freshToday = getLocalDateString();
       const safeStart = startDate > freshToday ? freshToday : startDate;
@@ -29,12 +38,15 @@ export function OnboardingView({ today, onNotify }: OnboardingViewProps) {
       });
     } catch {
       onNotify('Unable to save cycle — check device storage');
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
   return (
     <div className="min-h-[100dvh] w-full bg-slate-950 text-slate-100 p-6 flex flex-col justify-center items-center">
-      <div className="w-full max-w-md">
+      <div className="animate-view-in w-full max-w-md">
         <h1 className="text-2xl font-bold mb-2">Start Budget Cycle</h1>
         <p className="text-xs text-slate-400 mb-6">
           Set your spending cap separately from your actual bank and cash
@@ -104,7 +116,7 @@ export function OnboardingView({ today, onNotify }: OnboardingViewProps) {
               <input
                 type="date"
                 value={endDate}
-                min={today}
+                min={startDate}
                 onChange={(e) => {
                   if (e.target.value) setEndDate(e.target.value);
                 }}
@@ -114,9 +126,10 @@ export function OnboardingView({ today, onNotify }: OnboardingViewProps) {
           </div>
           <button
             type="submit"
-            className="w-full py-3.5 rounded-xl bg-emerald-500 text-slate-950 font-semibold text-lg"
+            disabled={isSubmitting}
+            className="btn-press w-full py-3.5 rounded-xl bg-emerald-500 text-slate-950 font-semibold text-lg disabled:opacity-50"
           >
-            Start Runway
+            {isSubmitting ? 'Starting...' : 'Start Runway'}
           </button>
         </form>
       </div>

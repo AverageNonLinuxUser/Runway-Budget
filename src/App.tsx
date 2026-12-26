@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   BarChart3,
@@ -8,6 +15,7 @@ import {
   Settings,
   Undo2,
   Wallet,
+  X,
 } from 'lucide-react';
 import {
   db,
@@ -28,12 +36,23 @@ import {
 } from './logic/allowance';
 import { AttributeDiscrepancyModal } from './components/AttributeDiscrepancyModal';
 import { CockpitView } from './components/CockpitView';
-import { ConfigsView } from './components/ConfigsView';
 import { OnboardingView } from './components/OnboardingView';
-import { ScanReceiptsView } from './components/ScanReceiptsView';
-import { StatsView } from './components/StatsView';
 import { SyncBalancesModal } from './components/SyncBalancesModal';
 import { TransactionModal } from './components/TransactionModal';
+
+const loadStatsView = () => import('./components/StatsView');
+const loadConfigsView = () => import('./components/ConfigsView');
+const loadScanReceiptsView = () => import('./components/ScanReceiptsView');
+
+const StatsView = lazy(() =>
+  loadStatsView().then((m) => ({ default: m.StatsView }))
+);
+const ConfigsView = lazy(() =>
+  loadConfigsView().then((m) => ({ default: m.ConfigsView }))
+);
+const ScanReceiptsView = lazy(() =>
+  loadScanReceiptsView().then((m) => ({ default: m.ScanReceiptsView }))
+);
 
 function getShortcutParams(): { open: boolean; account?: Account } {
   if (typeof window === 'undefined') return { open: false };
@@ -114,7 +133,10 @@ export default function App() {
     [activeCycle?.id]
   );
 
-  const todaySnapshot = useLiveQuery(() => db.dailySnapshots.get(today), [today]);
+  const todaySnapshot = useLiveQuery(
+    () => db.dailySnapshots.get(today).then((s) => s ?? null),
+    [today]
+  );
 
   // Navigation & Modals
   const [activeTab, setActiveTab] = useState<
@@ -147,12 +169,22 @@ export default function App() {
   } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const toastIdRef = useRef(0);
+  const undoBusyRef = useRef(false);
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastBanner(null);
+  }, []);
 
   const showToast = useCallback((label: string, undo?: () => Promise<void>) => {
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
     const nextId = ++toastIdRef.current;
+    undoBusyRef.current = false;
     setToastBanner({ id: nextId, label, undo });
     toastTimerRef.current = window.setTimeout(() => {
       setToastBanner((curr) => (curr?.id === nextId ? null : curr));
@@ -175,10 +207,32 @@ export default function App() {
     }
   }, [initialShortcut.open]);
 
+  // Idle warm-up preload for secondary views so first paint stays fast and tab switches stay instant
+  useEffect(() => {
+    if (!activeCycle) return;
+    const warmUp = () => {
+      void loadStatsView();
+      void loadConfigsView();
+      void loadScanReceiptsView();
+    };
+    const timer = window.setTimeout(() => {
+      const idleWin = window as Window & {
+        requestIdleCallback?: (cb: () => void) => number;
+      };
+      if (typeof idleWin.requestIdleCallback === 'function') {
+        idleWin.requestIdleCallback(warmUp);
+      } else {
+        warmUp();
+      }
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [activeCycle?.id, activeCycle]);
+
   useEffect(() => {
     if (
       activeCycle &&
-      (!todaySnapshot || todaySnapshot.cycleId !== activeCycle.id)
+      todaySnapshot !== undefined &&
+      (todaySnapshot === null || todaySnapshot.cycleId !== activeCycle.id)
     ) {
       refreshTodaySnapshot(activeCycle);
     }
@@ -204,32 +258,76 @@ export default function App() {
     [logOpen, editingTx?.id]
   );
 
+  // Desktop quick-log keyboard shortcut: press "n" or "+" when idle
+  useEffect(() => {
+    if (!activeCycle || logOpen || syncOpen || attributingGroupId) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'n' || e.key === '+') {
+        e.preventDefault();
+        openNewLog();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [activeCycle, logOpen, syncOpen, attributingGroupId, openNewLog]);
+
   const toastElement = toastBanner && (
-    <div className="fixed bottom-24 md:bottom-6 left-1/2 -translate-x-1/2 w-[90%] max-w-sm bg-slate-800 border border-slate-700 rounded-xl px-4 py-3 flex items-center justify-between shadow-lg z-40">
-      <span className="text-sm">{toastBanner.label}</span>
-      {toastBanner.undo && (
-        <button
-          type="button"
-          onClick={async () => {
-            if (toastTimerRef.current !== null) {
-              window.clearTimeout(toastTimerRef.current);
-              toastTimerRef.current = null;
-            }
-            const undoFn = toastBanner.undo;
-            setToastBanner(null);
-            try {
-              await undoFn?.();
-            } catch (err) {
-              showToast(
-                err instanceof Error ? err.message : 'Unable to undo change'
-              );
-            }
-          }}
-          className="flex items-center gap-1.5 text-emerald-400 font-semibold text-sm shrink-0 ml-3"
-        >
-          <Undo2 className="w-4 h-4" /> Undo
-        </button>
-      )}
+    <div className="fixed bottom-24 md:bottom-6 left-1/2 -translate-x-1/2 w-[90%] max-w-sm z-40 pointer-events-none">
+      <div
+        key={toastBanner.id}
+        role="status"
+        aria-live="polite"
+        className="animate-toast-in pointer-events-auto relative overflow-hidden bg-slate-800/95 backdrop-blur border border-slate-700 rounded-xl px-4 py-3 flex items-center justify-between gap-2 shadow-xl"
+      >
+        <span className="text-sm text-slate-100 break-words leading-snug">
+          {toastBanner.label}
+        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          {toastBanner.undo && (
+            <button
+              type="button"
+              onClick={async () => {
+                if (undoBusyRef.current) return;
+                undoBusyRef.current = true;
+                const undoFn = toastBanner.undo;
+                dismissToast();
+                try {
+                  await undoFn?.();
+                } catch (err) {
+                  showToast(
+                    err instanceof Error ? err.message : 'Unable to undo change'
+                  );
+                } finally {
+                  undoBusyRef.current = false;
+                }
+              }}
+              className="btn-press flex items-center gap-1 text-emerald-400 hover:text-emerald-300 font-semibold text-sm"
+            >
+              <Undo2 className="w-4 h-4" /> Undo
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={dismissToast}
+            aria-label="Dismiss notification"
+            className="btn-press p-0.5 text-slate-400 hover:text-slate-200"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+        <div className="animate-toast-bar absolute bottom-0 inset-x-0 h-0.5 bg-emerald-400/70" />
+      </div>
     </div>
   );
 
@@ -262,20 +360,42 @@ export default function App() {
     }
   };
 
+  const tabIndex =
+    activeTab === 'cockpit'
+      ? 0
+      : activeTab === 'stats'
+        ? 1
+        : activeTab === 'configs'
+          ? 2
+          : -1;
+
+  const suspenseFallback = (
+    <div className="rounded-2xl bg-slate-900/60 border border-slate-800/80 h-48 animate-pulse" />
+  );
+
   return (
     <div className="min-h-[100dvh] w-full bg-slate-950 text-slate-100 flex flex-col">
       {/* Extra bottom padding on mobile so nothing ever scrolls behind the bottom bar */}
       <main className="flex-1 w-full max-w-6xl mx-auto p-5 md:p-8 pb-36 md:pb-12 space-y-6">
-        {/* Top Bar: 3-Tab Switcher + Desktop Action Buttons */}
+        {/* Top Bar: 3-Tab Switcher with Sliding Pill + Desktop Action Buttons */}
         <header className="flex flex-wrap items-center justify-between gap-3">
-          <nav className="flex-1 min-w-[240px] max-w-md grid grid-cols-3 gap-1 bg-slate-900 border border-slate-800 p-1 rounded-2xl">
+          <nav className="relative flex-1 min-w-[240px] max-w-md grid grid-cols-3 bg-slate-900 border border-slate-800 p-1 rounded-2xl">
+            <div
+              aria-hidden="true"
+              className={`pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-0.5rem)/3)] rounded-xl bg-slate-800 transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                tabIndex < 0 ? 'opacity-0' : 'opacity-100'
+              }`}
+              style={{
+                transform: `translateX(${Math.max(0, tabIndex) * 100}%)`,
+              }}
+            />
             <button
               type="button"
               onClick={() => setActiveTab('cockpit')}
-              className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+              className={`btn-press relative z-10 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 ${
                 activeTab === 'cockpit'
-                  ? 'bg-slate-800 text-white'
-                  : 'text-slate-400'
+                  ? 'text-white'
+                  : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               <Wallet className="w-3.5 h-3.5" /> Cockpit
@@ -283,10 +403,10 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab('stats')}
-              className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+              className={`btn-press relative z-10 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 ${
                 activeTab === 'stats'
-                  ? 'bg-slate-800 text-white'
-                  : 'text-slate-400'
+                  ? 'text-white'
+                  : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               <BarChart3 className="w-3.5 h-3.5" /> Stats
@@ -294,10 +414,10 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab('configs')}
-              className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+              className={`btn-press relative z-10 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 ${
                 activeTab === 'configs'
-                  ? 'bg-slate-800 text-white'
-                  : 'text-slate-400'
+                  ? 'text-white'
+                  : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               <Settings className="w-3.5 h-3.5" /> Configs
@@ -309,14 +429,14 @@ export default function App() {
             <button
               type="button"
               onClick={() => setSyncOpen(true)}
-              className="h-10 px-3.5 rounded-xl bg-slate-900 border border-slate-800 text-xs font-semibold flex items-center gap-1.5 text-slate-200 hover:border-slate-700 transition"
+              className="btn-press h-10 px-3.5 rounded-xl bg-slate-900 border border-slate-800 text-xs font-semibold flex items-center gap-1.5 text-slate-200 hover:border-slate-700"
             >
               <RefreshCw className="w-3.5 h-3.5" /> Sync
             </button>
             <button
               type="button"
               onClick={openScanPage}
-              className={`h-10 px-3.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition ${
+              className={`btn-press h-10 px-3.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 ${
                 activeTab === 'scan'
                   ? 'bg-emerald-500/20 border-emerald-500 text-emerald-300'
                   : 'bg-slate-900 border-slate-800 text-slate-200 hover:border-slate-700'
@@ -328,7 +448,8 @@ export default function App() {
             <button
               type="button"
               onClick={() => openNewLog()}
-              className="h-10 px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 bg-emerald-500 text-slate-950 hover:bg-emerald-400 transition"
+              title="Log entry (shortcut: N)"
+              className="btn-press h-10 px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 bg-emerald-500 text-slate-950 hover:bg-emerald-400"
             >
               <Plus className="w-4 h-4" /> Log
             </button>
@@ -337,7 +458,7 @@ export default function App() {
 
         {/* Past Deadline Prompt */}
         {isPastDeadline && activeTab !== 'configs' && (
-          <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-200">
+          <div className="animate-view-in rounded-xl bg-amber-500/10 border border-amber-500/25 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-200">
             <span>
               Cycle deadline ({activeCycle.endDate}) has passed. Start a new
               cycle when ready.
@@ -352,48 +473,56 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'scan' ? (
-          <ScanReceiptsView
-            cycle={activeCycle}
-            transactions={txs}
-            settings={appSettings}
-            today={today}
-            onBack={() => setActiveTab(previousTab)}
-            onOpenConfigs={() => setActiveTab('configs')}
-            onSaved={() => setActiveTab('cockpit')}
-            onNotify={showToast}
-          />
-        ) : activeTab === 'stats' ? (
-          <StatsView
-            cycle={activeCycle}
-            transactions={txs}
-            lockedAllowance={lockedAllowance}
-            today={today}
-          />
-        ) : activeTab === 'configs' ? (
-          <ConfigsView
-            key={`${activeCycle.id}-${activeCycle.startDate}-${activeCycle.totalBudget}-${activeCycle.endDate}-${activeCycle.bufferPercent}`}
-            cycle={activeCycle}
-            currentOnHand={balances.onHand}
-            currentBank={balances.bank}
-            settings={appSettings}
-            today={today}
-            onNotify={(msg) => showToast(msg)}
-          />
-        ) : (
-          <CockpitView
-            key={activeCycle.id}
-            cycle={activeCycle}
-            transactions={txs}
-            balances={balances}
-            lockedAllowance={lockedAllowance}
-            today={today}
-            onOpenSync={() => setSyncOpen(true)}
-            onEditTransaction={openEditLog}
-            onAttributeSyncGroup={(gid) => setAttributingGroupId(gid)}
-            onResolveSyncGroup={handleResolveSyncGroup}
-          />
-        )}
+        <div key={activeTab} className="animate-view-in">
+          {activeTab === 'scan' ? (
+            <Suspense fallback={suspenseFallback}>
+              <ScanReceiptsView
+                cycle={activeCycle}
+                transactions={txs}
+                settings={appSettings}
+                today={today}
+                onBack={() => setActiveTab(previousTab)}
+                onOpenConfigs={() => setActiveTab('configs')}
+                onSaved={() => setActiveTab('cockpit')}
+                onNotify={showToast}
+              />
+            </Suspense>
+          ) : activeTab === 'stats' ? (
+            <Suspense fallback={suspenseFallback}>
+              <StatsView
+                cycle={activeCycle}
+                transactions={txs}
+                lockedAllowance={lockedAllowance}
+                today={today}
+              />
+            </Suspense>
+          ) : activeTab === 'configs' ? (
+            <Suspense fallback={suspenseFallback}>
+              <ConfigsView
+                key={`${activeCycle.id}-${activeCycle.startDate}-${activeCycle.totalBudget}-${activeCycle.endDate}-${activeCycle.bufferPercent}`}
+                cycle={activeCycle}
+                currentOnHand={balances.onHand}
+                currentBank={balances.bank}
+                settings={appSettings}
+                today={today}
+                onNotify={(msg) => showToast(msg)}
+              />
+            </Suspense>
+          ) : (
+            <CockpitView
+              key={activeCycle.id}
+              cycle={activeCycle}
+              transactions={txs}
+              balances={balances}
+              lockedAllowance={lockedAllowance}
+              today={today}
+              onOpenSync={() => setSyncOpen(true)}
+              onEditTransaction={openEditLog}
+              onAttributeSyncGroup={(gid) => setAttributingGroupId(gid)}
+              onResolveSyncGroup={handleResolveSyncGroup}
+            />
+          )}
+        </div>
       </main>
 
       {toastElement}
@@ -404,7 +533,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setSyncOpen(true)}
-            className="h-14 w-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-300 transition shrink-0"
+            className="btn-press h-14 w-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-300 shrink-0"
             aria-label="Sync Accounts"
           >
             <RefreshCw className="w-5 h-5" />
@@ -412,7 +541,7 @@ export default function App() {
           <button
             type="button"
             onClick={openScanPage}
-            className={`h-14 w-14 rounded-2xl border flex items-center justify-center transition shrink-0 ${
+            className={`btn-press h-14 w-14 rounded-2xl border flex items-center justify-center shrink-0 ${
               activeTab === 'scan'
                 ? 'bg-emerald-500/20 border-emerald-500 text-emerald-300'
                 : 'bg-slate-900 border-slate-800 text-slate-300'
@@ -424,7 +553,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => openNewLog()}
-            className="flex-1 h-14 rounded-2xl font-bold text-lg flex items-center justify-center gap-2 bg-emerald-500 text-slate-950 active:scale-[0.98] transition"
+            className="btn-press flex-1 h-14 rounded-2xl font-bold text-lg flex items-center justify-center gap-2 bg-emerald-500 text-slate-950"
           >
             <Plus className="w-6 h-6" /> Log
           </button>

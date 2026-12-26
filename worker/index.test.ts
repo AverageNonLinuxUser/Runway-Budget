@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   createWorkerHandler,
   MAX_BODY_BYTES,
+  MISTRAL_MAX_TOKENS,
   type Env,
 } from './index';
 
@@ -179,8 +180,9 @@ describe('worker /api/scan-receipt', () => {
     const fetchFn = vi.fn<typeof fetch>(async (_input, init) => {
       const sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
       expect(sent.model).toBe('mistral-5-flash');
-      expect(sent.temperature).toBe(0);
-      expect(sent.max_tokens).toBeTypeOf('number');
+      expect(sent.reasoning_effort).toBe('low');
+      expect(sent.temperature).toBeUndefined();
+      expect(sent.max_tokens).toBe(MISTRAL_MAX_TOKENS);
       expect(sent.response_format).toMatchObject({
         type: 'json_schema',
         json_schema: {
@@ -365,5 +367,189 @@ describe('worker /api/scan-receipt', () => {
     expect(((await truncated.json()) as { code: string }).code).toBe(
       'TRUNCATED_MODEL_OUTPUT'
     );
+  });
+
+  it('sends temperature=0 and top_p=1 for non-Mistral-5 models without reasoning_effort', async () => {
+    const fetchFn = vi.fn<typeof fetch>(async (_input, init) => {
+      const sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(sent.model).toBe('mistral-small-2603');
+      expect(sent.temperature).toBe(0);
+      expect(sent.top_p).toBe(1);
+      expect(sent.max_tokens).toBe(MISTRAL_MAX_TOKENS);
+      expect(sent.reasoning_effort).toBeUndefined();
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '{"entries":[]}' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const { env } = makeEnv();
+    const handler = createWorkerHandler({ fetchFn, logFn: () => undefined });
+    const res = await handler.fetch(
+      makeScanRequest(
+        JSON.stringify({ model: 'mistral-small-2603', image: VALID_IMAGE })
+      ),
+      env
+    );
+    expect(res.status).toBe(200);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('classifies thinking-only length truncation as TRUNCATED_MODEL_OUTPUT and strips inline <think> blocks', async () => {
+    const { env } = makeEnv();
+    const reqBody = JSON.stringify({ model: 'mistral-5-flash', image: VALID_IMAGE });
+
+    const thinkingTruncated = createWorkerHandler({
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'length',
+                message: {
+                  content: [{ type: 'thinking', text: 'still reasoning...' }],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        ),
+      logFn: () => undefined,
+    });
+    const truncRes = await thinkingTruncated.fetch(makeScanRequest(reqBody), env);
+    expect(truncRes.status).toBe(502);
+    expect(((await truncRes.json()) as { code: string }).code).toBe(
+      'TRUNCATED_MODEL_OUTPUT'
+    );
+
+    const thinkTagHandler = createWorkerHandler({
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    '<think>Draft {"entries": bad}</think>\n{"entries":[{"amount":89,"note":"Khao Man Gai","date":"2026-12-26","tag":"Food","currency":"THB"}]}',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        ),
+      logFn: () => undefined,
+    });
+    const tagRes = await thinkTagHandler.fetch(makeScanRequest(reqBody), env);
+    expect(tagRes.status).toBe(200);
+    const tagJson = (await tagRes.json()) as { entries: Array<{ amount: number; note: string }> };
+    expect(tagJson.entries).toHaveLength(1);
+    expect(tagJson.entries[0].amount).toBe(89);
+  });
+
+  it('retries once with universal json_object payload on 422 param/schema error, and does not retry on 404', async () => {
+    const { env } = makeEnv();
+    const reqBody = JSON.stringify({ model: 'mistral-5-flash', image: VALID_IMAGE });
+
+    const retryCalls: Array<Record<string, unknown>> = [];
+    const retryHandler = createWorkerHandler({
+      fetchFn: async (_input, init) => {
+        const sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        retryCalls.push(sent);
+        if (retryCalls.length === 1) {
+          return new Response(
+            JSON.stringify({
+              detail: [{ msg: 'Unsupported parameter: reasoning_effort / json_schema' }],
+            }),
+            { status: 422, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    '{"entries":[{"amount":65,"note":"Iced Coffee","date":"2026-12-26","tag":"Coffee","currency":"THB"}]}',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+      logFn: () => undefined,
+    });
+    const retryRes = await retryHandler.fetch(makeScanRequest(reqBody), env);
+    expect(retryRes.status).toBe(200);
+    expect(retryCalls).toHaveLength(2);
+    expect(retryCalls[1].response_format).toEqual({ type: 'json_object' });
+    expect(retryCalls[1].reasoning_effort).toBeUndefined();
+    expect(retryCalls[1].temperature).toBeUndefined();
+
+    const noRetryFetch = vi.fn<typeof fetch>(
+      async () =>
+        new Response(JSON.stringify({ message: 'Invalid model' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        })
+    );
+    const noRetryHandler = createWorkerHandler({
+      fetchFn: noRetryFetch,
+      logFn: () => undefined,
+    });
+    const r404 = await noRetryHandler.fetch(makeScanRequest(reqBody), env);
+    expect(r404.status).toBe(400);
+    expect(noRetryFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves long upstream error messages with error code and detail loc while redacting API key', async () => {
+    const { env } = makeEnv();
+    const reqBody = JSON.stringify({ model: 'mistral-5-flash', image: VALID_IMAGE });
+
+    const longDetail =
+      'Invalid request parameter value provided for this model endpoint because strict validation rejected the field alongside additional schema constraints and key leakage check';
+    const detailHandler = createWorkerHandler({
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            detail: [
+              {
+                loc: ['body', 'reasoning_effort'],
+                msg: `${longDetail} ${TEST_KEY}`,
+              },
+            ],
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        ),
+      logFn: () => undefined,
+    });
+    const detailRes = await detailHandler.fetch(makeScanRequest(reqBody), env);
+    expect(detailRes.status).toBe(400);
+    const detailJson = (await detailRes.json()) as { error: string };
+    expect(detailJson.error).toContain('body.reasoning_effort:');
+    expect(detailJson.error).toContain(longDetail);
+    expect(detailJson.error).toContain('[redacted]');
+    expect(detailJson.error).not.toContain(TEST_KEY);
+    expect(detailJson.error.length).toBeGreaterThan(200);
+
+    const longMsg = `${'x'.repeat(180)} tail-marker`;
+    const codeHandler = createWorkerHandler({
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            code: 3054,
+            message: longMsg,
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        ),
+      logFn: () => undefined,
+    });
+    const codeRes = await codeHandler.fetch(makeScanRequest(reqBody), env);
+    expect(codeRes.status).toBe(400);
+    const codeJson = (await codeRes.json()) as { error: string };
+    expect(codeJson.error).toContain('[code 3054]');
+    expect(codeJson.error).toContain('tail-marker');
   });
 });

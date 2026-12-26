@@ -51,6 +51,7 @@ describe('receiptScan logic', () => {
 
   it('validates Mistral model IDs with strict allowlist', () => {
     expect(isValidMistralModel('mistral-5-flash')).toBe(true);
+    expect(isValidMistralModel('mistral-5-nano')).toBe(true);
     expect(isValidMistralModel('mistral-small-2603')).toBe(true);
     expect(isValidMistralModel('mistral-large-4-0')).toBe(true);
     expect(isValidMistralModel('pixtral-12b-2409')).toBe(true);
@@ -59,6 +60,41 @@ describe('receiptScan logic', () => {
     expect(isValidMistralModel('../hack')).toBe(false);
     expect(isValidMistralModel('model with space')).toBe(false);
     expect(isValidMistralModel('a'.repeat(65))).toBe(false);
+  });
+
+  it('converts Thai Buddhist Era dates and strips currency symbols from string amounts', () => {
+    const entries = normalizeScannedEntries(
+      [
+        {
+          amount: '฿1,250.50',
+          note: 'Lotus',
+          date: '2569-12-20',
+          tag: 'Food',
+          currency: 'THB',
+        },
+        {
+          amount: 'THB 89.00',
+          note: 'Cafe',
+          date: '2569-12-26',
+        },
+      ],
+      {
+        sourcePhotoId: 'p-be',
+        tags: ['Food', 'Coffee'],
+        today: '2026-12-26',
+        cycleStartDate: '2026-12-01',
+        defaultAccount: 'on_hand',
+      }
+    );
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toMatchObject({
+      amount: '1250.5',
+      effectiveDate: '2026-12-20',
+    });
+    expect(entries[1]).toMatchObject({
+      amount: '89',
+      effectiveDate: '2026-12-26',
+    });
   });
 
   it('normalizes valid entries and rejects hallucinated amounts or invalid dates', () => {

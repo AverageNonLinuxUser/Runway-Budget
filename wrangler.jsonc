@@ -1,7 +1,7 @@
 {
   "name": "runway-budget",
   "main": "worker/index.ts",
-  "compatibility_date": "2026-12-08",
+  "compatibility_date": "2026-12-26",
   "previews": {},
   "observability": {
     "enabled": true,

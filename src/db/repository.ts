@@ -14,6 +14,7 @@ import {
   getLocalDateString,
   getTransactionAccountDeltas,
   isValidIsoDate,
+  MAX_SAFE_AMOUNT,
   roundCurrency,
 } from '../logic/allowance';
 
@@ -27,6 +28,108 @@ const VALID_TX_TYPES = new Set<TxType>([
 
 function isFiniteNumber(val: unknown): val is number {
   return typeof val === 'number' && Number.isFinite(val);
+}
+
+function clampSafeAmount(val: number): number {
+  if (!isFiniteNumber(val)) return 0;
+  return Math.min(MAX_SAFE_AMOUNT, Math.max(0, roundCurrency(val)));
+}
+
+function normalizeTagList(rawTags: string[]): string[] {
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const tag of rawTags) {
+    if (typeof tag !== 'string') continue;
+    const trimmed = tag.replace(/\s+/g, ' ').trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleaned.push(trimmed);
+  }
+  return cleaned;
+}
+
+function assertValidTransactionFields(
+  data: Pick<
+    Transaction,
+    'type' | 'amount' | 'account' | 'toAccount' | 'effectiveDate'
+  >
+): number {
+  if (!VALID_TX_TYPES.has(data.type)) {
+    throw new Error('Invalid transaction type.');
+  }
+  if (!VALID_ACCOUNTS.has(data.account)) {
+    throw new Error('Invalid account.');
+  }
+  if (!isValidIsoDate(data.effectiveDate)) {
+    throw new Error('Enter a valid date.');
+  }
+  const normalizedAmount = roundCurrency(data.amount);
+  if (!isFiniteNumber(normalizedAmount) || normalizedAmount <= 0) {
+    throw new Error('Enter a valid amount greater than ฿0.');
+  }
+  if (normalizedAmount > MAX_SAFE_AMOUNT) {
+    throw new Error('Amount exceeds maximum supported limit.');
+  }
+  if (data.type === 'transfer') {
+    if (
+      !data.toAccount ||
+      !VALID_ACCOUNTS.has(data.toAccount) ||
+      data.toAccount === data.account
+    ) {
+      throw new Error('Transfer requires a different destination account.');
+    }
+  }
+  return normalizedAmount;
+}
+
+function buildUpdatedTransaction(
+  existing: Transaction,
+  updates: Omit<Transaction, 'id' | 'cycleId' | 'createdAt'>,
+  normalizedAmount: number,
+  preserveAttribution: boolean
+): Transaction {
+  const isTransfer = updates.type === 'transfer';
+  const next: Transaction = {
+    id: existing.id,
+    cycleId: existing.cycleId,
+    type: updates.type,
+    amount: normalizedAmount,
+    account: updates.account,
+    effectiveDate: updates.effectiveDate,
+    createdAt: existing.createdAt,
+  };
+  if (isTransfer && updates.toAccount) {
+    next.toAccount = updates.toAccount;
+  }
+  if (updates.affectsBudget !== undefined) {
+    next.affectsBudget = updates.affectsBudget;
+  }
+  const cleanedTag =
+    !isTransfer && typeof updates.tag === 'string' && updates.tag.trim()
+      ? updates.tag.trim()
+      : undefined;
+  if (cleanedTag) {
+    next.tag = cleanedTag;
+  }
+  const cleanedNote =
+    typeof updates.note === 'string' && updates.note.trim()
+      ? updates.note.trim()
+      : undefined;
+  if (cleanedNote) {
+    next.note = cleanedNote;
+  }
+  if (existing.syncGroupId) {
+    next.syncGroupId = existing.syncGroupId;
+  }
+  if (existing.syncResolved !== undefined) {
+    next.syncResolved = existing.syncResolved;
+  }
+  if (preserveAttribution && existing.attributedFromSyncGroupId) {
+    next.attributedFromSyncGroupId = existing.attributedFromSyncGroupId;
+  }
+  return next;
 }
 
 function assertSufficientBalance(
@@ -114,7 +217,7 @@ export async function addTransaction(
       .where('cycleId')
       .equals(cycle.id)
       .toArray();
-    const normalizedAmount = roundCurrency(data.amount);
+    const normalizedAmount = assertValidTransactionFields(data);
     assertSufficientBalance(cycle, existingTxs, {
       type: data.type,
       amount: normalizedAmount,
@@ -129,6 +232,9 @@ export async function addTransaction(
       cycleId: cycle.id,
       createdAt: Date.now(),
     };
+    if (newTx.type !== 'transfer') delete newTx.toAccount;
+    if (newTx.type === 'transfer' || !newTx.tag?.trim()) delete newTx.tag;
+    if (!newTx.note?.trim()) delete newTx.note;
     assertValidResultingBalances(cycle, existingTxs, [...existingTxs, newTx]);
 
     await db.transactions.add(newTx);
@@ -154,26 +260,18 @@ export async function addTransactions(
 
     const baseCreatedAt = Date.now();
     const newTxs: Transaction[] = entries.map((entry, idx) => {
-      const normalizedAmount = roundCurrency(entry.amount);
-      if (!isFiniteNumber(normalizedAmount) || normalizedAmount <= 0) {
-        throw new Error('Each entry must have an amount greater than ฿0.');
-      }
-      if (!isValidIsoDate(entry.effectiveDate)) {
-        throw new Error('Each entry must have a valid date.');
-      }
-      if (!VALID_ACCOUNTS.has(entry.account)) {
-        throw new Error('Each entry must have a valid account.');
-      }
-      if (!VALID_TX_TYPES.has(entry.type)) {
-        throw new Error('Each entry must have a valid transaction type.');
-      }
-      return {
+      const normalizedAmount = assertValidTransactionFields(entry);
+      const tx: Transaction = {
         ...entry,
         amount: normalizedAmount,
         id: crypto.randomUUID(),
         cycleId: cycle.id,
         createdAt: baseCreatedAt + idx,
       };
+      if (tx.type !== 'transfer') delete tx.toAccount;
+      if (tx.type === 'transfer' || !tx.tag?.trim()) delete tx.tag;
+      if (!tx.note?.trim()) delete tx.note;
+      return tx;
     });
 
     assertValidResultingBalances(cycle, existingTxs, [...existingTxs, ...newTxs]);
@@ -302,16 +400,18 @@ export async function updateTransaction(
 ) {
   await db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
     const existing = await db.transactions.get(txId);
-    if (!existing) return;
-
-    const normalizedAmount = roundCurrency(updates.amount);
+    if (!existing || existing.cycleId !== cycle.id) return;
 
     // 1. Grouped sync_adjustment update: keep affectsBudget synchronized across the pair
     if (existing.type === 'sync_adjustment' && existing.syncGroupId) {
-      await db.transactions.update(txId, {
-        ...updates,
-        amount: normalizedAmount,
-      });
+      const normalizedAmount = roundCurrency(updates.amount);
+      const updatedRecord = buildUpdatedTransaction(
+        existing,
+        { ...updates, type: 'sync_adjustment' },
+        normalizedAmount,
+        false
+      );
+      await db.transactions.put(updatedRecord);
       const siblings = await db.transactions
         .where('syncGroupId')
         .equals(existing.syncGroupId)
@@ -327,6 +427,11 @@ export async function updateTransaction(
       return;
     }
 
+    const normalizedAmount =
+      updates.type === 'sync_adjustment'
+        ? roundCurrency(updates.amount)
+        : assertValidTransactionFields(updates);
+
     // 2. Updating a transaction attributed from a sync group: adjust sync group inversely so live balances stay locked
     if (existing.attributedFromSyncGroupId) {
       const oldDeltas = getTransactionAccountDeltas(existing);
@@ -337,11 +442,13 @@ export async function updateTransaction(
         toAccount: updates.toAccount,
       });
 
-      await db.transactions.update(txId, {
-        ...updates,
-        amount: normalizedAmount,
-        attributedFromSyncGroupId: existing.attributedFromSyncGroupId,
-      });
+      const updatedRecord = buildUpdatedTransaction(
+        existing,
+        updates,
+        normalizedAmount,
+        true
+      );
+      await db.transactions.put(updatedRecord);
 
       await applySyncGroupDelta(
         cycle.id,
@@ -376,11 +483,12 @@ export async function updateTransaction(
       txId
     );
 
-    const updatedTx: Transaction = {
-      ...existing,
-      ...updates,
-      amount: normalizedAmount,
-    };
+    const updatedTx = buildUpdatedTransaction(
+      existing,
+      updates,
+      normalizedAmount,
+      false
+    );
     const afterTxs = existingTxs.map((t) => (t.id === txId ? updatedTx : t));
     assertValidResultingBalances(cycle, existingTxs, afterTxs);
 
@@ -389,10 +497,7 @@ export async function updateTransaction(
       affectsMorningLock(existing, today) ||
       affectsMorningLock(updatedTx, today);
 
-    await db.transactions.update(txId, {
-      ...updates,
-      amount: normalizedAmount,
-    });
+    await db.transactions.put(updatedTx);
 
     if (shouldRefreshLock) {
       await refreshTodaySnapshot(cycle);
@@ -406,7 +511,7 @@ export async function deleteTransaction(
 ): Promise<Transaction | undefined> {
   return db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
     const tx = await db.transactions.get(txId);
-    if (!tx) return undefined;
+    if (!tx || tx.cycleId !== cycle.id) return undefined;
 
     await db.transactions.delete(txId);
 
@@ -528,8 +633,8 @@ export async function syncActualBalances(
   deductMissingFromBudget: boolean
 ): Promise<string | null> {
   return db.transaction('rw', db.transactions, db.dailySnapshots, async () => {
-    const safeOnHand = Math.max(0, roundCurrency(actualOnHand));
-    const safeBank = Math.max(0, roundCurrency(actualBank));
+    const safeOnHand = clampSafeAmount(actualOnHand);
+    const safeBank = clampSafeAmount(actualBank);
 
     const txs = await db.transactions
       .where('cycleId')
@@ -651,13 +756,7 @@ export async function attributeSyncDiscrepancy(
   if (data.type === 'sync_adjustment') {
     throw new Error('Cannot attribute a sync adjustment directly.');
   }
-  const normalizedAmount = roundCurrency(data.amount);
-  if (!isFiniteNumber(normalizedAmount) || normalizedAmount <= 0) {
-    throw new Error('Enter a valid amount greater than ฿0.');
-  }
-  if (!isValidIsoDate(data.effectiveDate)) {
-    throw new Error('Invalid transaction date.');
-  }
+  const normalizedAmount = assertValidTransactionFields(data);
 
   let createdTxId = '';
   let previousGroupRows: Transaction[] = [];
@@ -761,7 +860,7 @@ export async function updateCycleConfig(
         startDate: safeStart,
         endDate: safeEnd,
         bufferPercent: Math.min(100, Math.max(0, updates.bufferPercent)),
-        totalBudget: Math.max(0, roundCurrency(updates.totalBudget)),
+        totalBudget: clampSafeAmount(updates.totalBudget),
       });
       const updated = await db.cycles.get(cycleId);
       if (updated) {
@@ -808,9 +907,9 @@ export async function startNewCycle(
         id: crypto.randomUUID(),
         startDate: startDay,
         endDate: endDay,
-        totalBudget: Math.max(0, roundCurrency(params.totalBudget)),
-        initialOnHand: Math.max(0, roundCurrency(params.initialOnHand)),
-        initialBank: Math.max(0, roundCurrency(params.initialBank)),
+        totalBudget: clampSafeAmount(params.totalBudget),
+        initialOnHand: clampSafeAmount(params.initialOnHand),
+        initialBank: clampSafeAmount(params.initialBank),
         bufferPercent: Math.min(100, Math.max(0, params.bufferPercent)),
         status: 'active',
       };
@@ -824,10 +923,13 @@ export async function saveSettings(
   tags: string[],
   defaultAccount: Account
 ): Promise<void> {
+  const cleanedTags = normalizeTagList(tags);
   const settings: AppSettings = {
     id: 'default',
-    tags: tags.length > 0 ? tags : DEFAULT_TAGS,
-    defaultAccount,
+    tags: cleanedTags.length > 0 ? cleanedTags : DEFAULT_TAGS,
+    defaultAccount: VALID_ACCOUNTS.has(defaultAccount)
+      ? defaultAccount
+      : 'on_hand',
   };
   await db.settings.put(settings);
 }
@@ -901,12 +1003,19 @@ function validateAndNormalizeBackup(parsed: unknown): {
     if (c.startDate > c.endDate) {
       throw new Error('Cycle startDate cannot be after endDate.');
     }
-    if (!isFiniteNumber(c.initialOnHand) || !isFiniteNumber(c.initialBank)) {
+    if (
+      !isFiniteNumber(c.initialOnHand) ||
+      !isFiniteNumber(c.initialBank) ||
+      Math.abs(c.initialOnHand) > MAX_SAFE_AMOUNT ||
+      Math.abs(c.initialBank) > MAX_SAFE_AMOUNT
+    ) {
       throw new Error('Invalid cycle initial balances.');
     }
     if (
       c.totalBudget !== undefined &&
-      (!isFiniteNumber(c.totalBudget) || c.totalBudget < 0)
+      (!isFiniteNumber(c.totalBudget) ||
+        c.totalBudget < 0 ||
+        c.totalBudget > MAX_SAFE_AMOUNT)
     ) {
       throw new Error('Invalid cycle totalBudget.');
     }
@@ -958,14 +1067,22 @@ function validateAndNormalizeBackup(parsed: unknown): {
     if (typeof t.id !== 'string' || !t.id.trim() || txIds.has(t.id)) {
       throw new Error('Invalid or duplicate transaction id.');
     }
-    if (typeof t.cycleId !== 'string' || !t.cycleId.trim()) {
-      throw new Error('Invalid transaction cycleId.');
+    if (
+      typeof t.cycleId !== 'string' ||
+      !t.cycleId.trim() ||
+      !cycleIds.has(t.cycleId)
+    ) {
+      throw new Error('Transaction references unknown cycle.');
     }
     if (typeof t.type !== 'string' || !VALID_TX_TYPES.has(t.type as TxType)) {
       throw new Error('Invalid transaction type.');
     }
     const txType = t.type as TxType;
-    if (!isFiniteNumber(t.amount) || t.amount === 0) {
+    if (
+      !isFiniteNumber(t.amount) ||
+      t.amount === 0 ||
+      Math.abs(t.amount) > MAX_SAFE_AMOUNT
+    ) {
       throw new Error('Invalid transaction amount.');
     }
     if (txType !== 'sync_adjustment' && t.amount <= 0) {
@@ -983,6 +1100,12 @@ function validateAndNormalizeBackup(parsed: unknown): {
         !VALID_ACCOUNTS.has(t.toAccount as Account))
     ) {
       throw new Error('Invalid transaction toAccount.');
+    }
+    if (
+      txType === 'transfer' &&
+      (!t.toAccount || t.toAccount === t.account)
+    ) {
+      throw new Error('Transfer transaction has invalid destination account.');
     }
     if (!isValidIsoDate(t.effectiveDate)) {
       throw new Error('Invalid transaction effectiveDate.');
@@ -1044,8 +1167,12 @@ function validateAndNormalizeBackup(parsed: unknown): {
         if (!isValidIsoDate(s.date) || snapDates.has(s.date)) {
           throw new Error('Invalid or duplicate dailySnapshot date.');
         }
-        if (typeof s.cycleId !== 'string' || !s.cycleId.trim()) {
-          throw new Error('Invalid dailySnapshot cycleId.');
+        if (
+          typeof s.cycleId !== 'string' ||
+          !s.cycleId.trim() ||
+          !cycleIds.has(s.cycleId)
+        ) {
+          throw new Error('Daily snapshot references unknown cycle.');
         }
         if (
           !isFiniteNumber(s.startOfDayTotal) ||
@@ -1084,9 +1211,10 @@ function validateAndNormalizeBackup(parsed: unknown): {
         ) {
           throw new Error('Invalid settings defaultAccount.');
         }
+        const dedupedTags = normalizeTagList(st.tags as string[]);
         return {
           id: 'default',
-          tags: st.tags.length > 0 ? (st.tags as string[]) : DEFAULT_TAGS,
+          tags: dedupedTags.length > 0 ? dedupedTags : DEFAULT_TAGS,
           defaultAccount: st.defaultAccount as Account,
         };
       })

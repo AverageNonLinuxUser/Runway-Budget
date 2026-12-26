@@ -537,4 +537,82 @@ describe('repository integration', () => {
     txs = await db.transactions.where('cycleId').equals(cycle.id).toArray();
     expect(deriveSyncDiscrepancyGroups(txs)).toHaveLength(0);
   });
+
+  it('clears removed optional fields on update, deduplicates tags, and rejects orphaned or self-transfer backups', async () => {
+    const cycle = await seedActiveCycle();
+
+    const transferId = await addTransaction(cycle, {
+      type: 'transfer',
+      amount: 300,
+      account: 'bank',
+      toAccount: 'on_hand',
+      affectsBudget: false,
+      note: 'ATM cash',
+      effectiveDate: '2026-12-05',
+    });
+
+    // Switch transfer -> spend and clear note/tag; old toAccount & note must be removed cleanly
+    await updateTransaction(cycle, transferId, {
+      type: 'spend',
+      amount: 150,
+      account: 'bank',
+      affectsBudget: true,
+      effectiveDate: '2026-12-05',
+    });
+    const updated = await db.transactions.get(transferId);
+    expect(updated?.toAccount).toBeUndefined();
+    expect(updated?.note).toBeUndefined();
+    expect(updated?.tag).toBeUndefined();
+    expect('toAccount' in (updated ?? {})).toBe(false);
+    expect('note' in (updated ?? {})).toBe(false);
+
+    // Deduplicate tags case-insensitively while preserving first spelling
+    await saveSettings(['Food', '  food  ', 'BTS', 'bts', ''], 'on_hand');
+    expect((await db.settings.get('default'))?.tags).toEqual(['Food', 'BTS']);
+
+    // Orphaned cycleId rejected
+    await expect(
+      importBackupJSON(
+        JSON.stringify({
+          version: 3,
+          cycles: [cycle],
+          transactions: [
+            {
+              id: 'orphan-tx',
+              cycleId: 'missing-cycle',
+              type: 'spend',
+              amount: 50,
+              account: 'on_hand',
+              affectsBudget: true,
+              effectiveDate: '2026-12-05',
+              createdAt: 1000,
+            },
+          ],
+        })
+      )
+    ).rejects.toThrow(/unknown cycle/i);
+
+    // Self-transfer rejected
+    await expect(
+      importBackupJSON(
+        JSON.stringify({
+          version: 3,
+          cycles: [cycle],
+          transactions: [
+            {
+              id: 'self-tx',
+              cycleId: cycle.id,
+              type: 'transfer',
+              amount: 50,
+              account: 'bank',
+              toAccount: 'bank',
+              affectsBudget: false,
+              effectiveDate: '2026-12-05',
+              createdAt: 1000,
+            },
+          ],
+        })
+      )
+    ).rejects.toThrow(/destination account/i);
+  });
 });

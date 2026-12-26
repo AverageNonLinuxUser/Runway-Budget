@@ -20,14 +20,59 @@ export interface WorkerDeps {
 
 export const MAX_BODY_BYTES = 2_097_152; // 2 MB
 export const MISTRAL_API_URL = 'https://api.mistral.ai/v1/chat/completions';
-export const MISTRAL_TIMEOUT_MS = 25_000;
-export const MISTRAL_MAX_TOKENS = 1024;
+export const MISTRAL_TIMEOUT_MS = 45_000;
+export const MISTRAL_MAX_TOKENS = 4096;
 export const MISTRAL_MODEL_REGEX = /^[a-zA-Z0-9._:-]{1,64}$/;
 export const IMAGE_DATA_URL_REGEX =
   /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
-const BEARER_KEY_REGEX = /^Bearer ([A-Za-z0-9._~+/=-]{8,256})$/;
+const BEARER_KEY_REGEX = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,256})$/i;
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const CONTENT_LENGTH_REGEX = /^\d+$/;
+const COMPAT_RETRY_PATTERN =
+  /reasoning_effort|response_format|json_schema|strict|temperature|top_p|extra inputs|unrecognized|unsupported|3051|3054/i;
+
+export function isMistral5Model(model: string): boolean {
+  return /^mistral-5(?:-|$)/i.test(model.trim());
+}
+
+function stripThinkingBlocks(text: string): string {
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .trim();
+}
+
+function buildMistralRequestBody(
+  model: string,
+  messages: unknown[],
+  compatFallback: boolean
+): Record<string, unknown> {
+  if (compatFallback) {
+    return {
+      model,
+      max_tokens: MISTRAL_MAX_TOKENS,
+      response_format: { type: 'json_object' },
+      messages,
+    };
+  }
+  if (isMistral5Model(model)) {
+    return {
+      model,
+      reasoning_effort: 'low',
+      max_tokens: MISTRAL_MAX_TOKENS,
+      response_format: RECEIPT_RESPONSE_FORMAT,
+      messages,
+    };
+  }
+  return {
+    model,
+    temperature: 0,
+    top_p: 1,
+    max_tokens: MISTRAL_MAX_TOKENS,
+    response_format: RECEIPT_RESPONSE_FORMAT,
+    messages,
+  };
+}
 
 const API_HEADERS: Record<string, string> = {
   'Content-Type': 'application/json; charset=utf-8',
@@ -255,20 +300,24 @@ function extractAssistantResult(payload: unknown): {
   const message = first?.message;
   if (!message || typeof message !== 'object') return { text: null, finishReason };
   const content = (message as { content?: unknown }).content;
-  if (typeof content === 'string') return { text: content, finishReason };
+  if (typeof content === 'string') {
+    const cleaned = stripThinkingBlocks(content);
+    return { text: cleaned || null, finishReason };
+  }
   if (Array.isArray(content)) {
-    const joined = content
-      .map((part) => {
-        if (typeof part === 'string') return part;
-        if (part && typeof part === 'object') {
-          const rec = part as { type?: unknown; text?: unknown };
-          if (rec.type === 'thinking') return '';
-          if (typeof rec.text === 'string') return rec.text;
-        }
-        return '';
-      })
-      .join('')
-      .trim();
+    const joined = stripThinkingBlocks(
+      content
+        .map((part) => {
+          if (typeof part === 'string') return part;
+          if (part && typeof part === 'object') {
+            const rec = part as { type?: unknown; text?: unknown };
+            if (rec.type === 'thinking') return '';
+            if (typeof rec.text === 'string') return rec.text;
+          }
+          return '';
+        })
+        .join('')
+    );
     return { text: joined || null, finishReason };
   }
   return { text: null, finishReason };
@@ -351,48 +400,74 @@ function isTimeoutError(err: unknown): boolean {
   return name === 'TimeoutError' || name === 'AbortError';
 }
 
-async function readSafeUpstreamError(
+async function inspectUpstreamError(
   response: Response,
   apiKey: string
-): Promise<string | null> {
+): Promise<{ safeReason: string | null; shouldRetryCompat: boolean }> {
   let raw: string;
   try {
-    raw = (await response.text()).slice(0, 1024);
+    raw = (await response.text()).slice(0, 4096);
   } catch {
-    return null;
+    return { safeReason: null, shouldRetryCompat: false };
   }
-  if (!raw.trim()) return null;
+  if (!raw.trim()) {
+    return { safeReason: null, shouldRetryCompat: false };
+  }
+
+  const shouldRetryCompat =
+    (response.status === 400 || response.status === 422) &&
+    COMPAT_RETRY_PATTERN.test(raw);
+
+  const formatCodePrefix = (code: unknown): string => {
+    if (typeof code === 'string' && code.trim()) return `[code ${code.trim()}] `;
+    if (typeof code === 'number' && Number.isFinite(code)) return `[code ${code}] `;
+    return '';
+  };
 
   let message: string | null = null;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (typeof parsed.message === 'string') {
-      message = parsed.message;
+      message = `${formatCodePrefix(parsed.code)}${parsed.message}`;
     } else if (typeof parsed.detail === 'string') {
-      message = parsed.detail;
+      message = `${formatCodePrefix(parsed.code)}${parsed.detail}`;
     } else if (
       parsed.error &&
       typeof parsed.error === 'object' &&
       typeof (parsed.error as { message?: unknown }).message === 'string'
     ) {
-      message = (parsed.error as { message: string }).message;
+      const errObj = parsed.error as { message: string; code?: unknown };
+      message = `${formatCodePrefix(errObj.code ?? parsed.code)}${errObj.message}`;
     } else if (Array.isArray(parsed.detail) && parsed.detail.length > 0) {
-      const first = parsed.detail[0] as { msg?: unknown };
-      if (first && typeof first.msg === 'string') {
-        message = first.msg;
+      const parts = parsed.detail
+        .slice(0, 5)
+        .map((item) => {
+          if (!item || typeof item !== 'object') return null;
+          const rec = item as { loc?: unknown; msg?: unknown };
+          if (typeof rec.msg !== 'string' || !rec.msg.trim()) return null;
+          const loc = Array.isArray(rec.loc)
+            ? `${rec.loc.map(String).join('.')}: `
+            : '';
+          return `${loc}${rec.msg}`;
+        })
+        .filter((part): part is string => Boolean(part));
+      if (parts.length > 0) {
+        message = parts.join('; ');
       }
     }
   } catch {
-    return null;
+    message = raw;
   }
 
-  if (!message) return null;
+  if (!message) {
+    return { safeReason: null, shouldRetryCompat };
+  }
   const scrubbed = stripControlChars(message)
     .replaceAll(apiKey, '[redacted]')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 120);
-  return scrubbed || null;
+    .slice(0, 1000);
+  return { safeReason: scrubbed || null, shouldRetryCompat };
 }
 
 export function createWorkerHandler(deps: WorkerDeps = {}) {
@@ -530,40 +605,44 @@ export function createWorkerHandler(deps: WorkerDeps = {}) {
       const safeTags = sanitizeTags(tags);
       const safeToday = isValidIsoDate(today) ? today : undefined;
 
-      const mistralBody = {
-        model,
-        temperature: 0,
-        max_tokens: MISTRAL_MAX_TOKENS,
-        response_format: RECEIPT_RESPONSE_FORMAT,
-        messages: [
-          { role: 'system', content: buildSystemPrompt(safeTags, safeToday) },
-          {
-            role: 'user',
-            content: [
-              {
-                type: 'text',
-                text: 'Extract all receipt totals from this photo as JSON.',
-              },
-              {
-                type: 'image_url',
-                image_url: image,
-              },
-            ],
-          },
-        ],
-      };
+      const messages = [
+        { role: 'system', content: buildSystemPrompt(safeTags, safeToday) },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: 'Extract all receipt totals from this photo as JSON.',
+            },
+            {
+              type: 'image_url',
+              image_url: image,
+            },
+          ],
+        },
+      ];
 
-      let upstreamResponse: Response;
-      try {
-        upstreamResponse = await fetchFn(MISTRAL_API_URL, {
+      const sendMistralRequest = async (compatFallback: boolean): Promise<Response> => {
+        const remainingTimeoutMs = Math.max(
+          5_000,
+          timeoutMs - Math.max(0, nowFn() - startMs)
+        );
+        return fetchFn(MISTRAL_API_URL, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${apiKey}`,
           },
-          body: JSON.stringify(mistralBody),
-          signal: AbortSignal.timeout(timeoutMs),
+          body: JSON.stringify(
+            buildMistralRequestBody(model, messages, compatFallback)
+          ),
+          signal: AbortSignal.timeout(remainingTimeoutMs),
         });
+      };
+
+      let upstreamResponse: Response;
+      try {
+        upstreamResponse = await sendMistralRequest(false);
       } catch (err) {
         if (isTimeoutError(err)) {
           emitLog('scan_error', 504, 'TIMEOUT');
@@ -580,38 +659,84 @@ export function createWorkerHandler(deps: WorkerDeps = {}) {
       }
 
       if (!upstreamResponse.ok) {
-        const upStatus = upstreamResponse.status;
-        if (upStatus === 401 || upStatus === 403) {
+        let upStatus = upstreamResponse.status;
+        if (upStatus === 400 || upStatus === 404 || upStatus === 422) {
+          let errorInfo = await inspectUpstreamError(upstreamResponse, apiKey);
+          if (errorInfo.shouldRetryCompat) {
+            emitLog('scan_compat_retry', upStatus, 'COMPAT_FALLBACK', {
+              upstreamStatus: upStatus,
+            });
+            try {
+              upstreamResponse = await sendMistralRequest(true);
+            } catch (err) {
+              if (isTimeoutError(err)) {
+                emitLog('scan_error', 504, 'TIMEOUT');
+                return jsonResponse(504, {
+                  error: 'Scan timed out. Retry with a clearer or smaller photo.',
+                  code: 'TIMEOUT',
+                });
+              }
+              emitLog('scan_error', 502, 'UPSTREAM_NETWORK_ERROR');
+              return jsonResponse(502, {
+                error: 'Unable to reach Mistral API.',
+                code: 'UPSTREAM_NETWORK_ERROR',
+              });
+            }
+            if (!upstreamResponse.ok) {
+              upStatus = upstreamResponse.status;
+              if (upStatus === 400 || upStatus === 404 || upStatus === 422) {
+                errorInfo = await inspectUpstreamError(upstreamResponse, apiKey);
+              } else if (upStatus === 401 || upStatus === 403) {
+                emitLog('scan_error', 401, 'INVALID_API_KEY');
+                return jsonResponse(401, {
+                  error: 'Invalid Mistral API key.',
+                  code: 'INVALID_API_KEY',
+                });
+              } else if (upStatus === 429) {
+                emitLog('scan_error', 429, 'UPSTREAM_RATE_LIMIT');
+                return jsonResponse(429, {
+                  error: 'Mistral rate limit reached. Wait and retry.',
+                  code: 'UPSTREAM_RATE_LIMIT',
+                });
+              } else {
+                emitLog('scan_error', 502, 'UPSTREAM_ERROR');
+                return jsonResponse(502, {
+                  error: 'Mistral API returned an error. Retry shortly.',
+                  code: 'UPSTREAM_ERROR',
+                });
+              }
+            }
+          }
+          if (!upstreamResponse.ok) {
+            emitLog('scan_error', 400, 'UPSTREAM_BAD_REQUEST', {
+              upstreamStatus: upStatus,
+            });
+            return jsonResponse(400, {
+              error: errorInfo.safeReason
+                ? `Mistral rejected request (${upStatus}): ${errorInfo.safeReason}`
+                : `Mistral rejected the model or image (${upStatus}).`,
+              code: 'UPSTREAM_BAD_REQUEST',
+            });
+          }
+        } else if (upStatus === 401 || upStatus === 403) {
           emitLog('scan_error', 401, 'INVALID_API_KEY');
           return jsonResponse(401, {
             error: 'Invalid Mistral API key.',
             code: 'INVALID_API_KEY',
           });
-        }
-        if (upStatus === 429) {
+        } else if (upStatus === 429) {
           emitLog('scan_error', 429, 'UPSTREAM_RATE_LIMIT');
           return jsonResponse(429, {
             error: 'Mistral rate limit reached. Wait and retry.',
             code: 'UPSTREAM_RATE_LIMIT',
           });
-        }
-        if (upStatus === 400 || upStatus === 404 || upStatus === 422) {
-          const reason = await readSafeUpstreamError(upstreamResponse, apiKey);
-          emitLog('scan_error', 400, 'UPSTREAM_BAD_REQUEST', {
-            upstreamStatus: upStatus,
-          });
-          return jsonResponse(400, {
-            error: reason
-              ? `Mistral rejected request (${upStatus}): ${reason}`
-              : `Mistral rejected the model or image (${upStatus}).`,
-            code: 'UPSTREAM_BAD_REQUEST',
+        } else {
+          emitLog('scan_error', 502, 'UPSTREAM_ERROR');
+          return jsonResponse(502, {
+            error: 'Mistral API returned an error. Retry shortly.',
+            code: 'UPSTREAM_ERROR',
           });
         }
-        emitLog('scan_error', 502, 'UPSTREAM_ERROR');
-        return jsonResponse(502, {
-          error: 'Mistral API returned an error. Retry shortly.',
-          code: 'UPSTREAM_ERROR',
-        });
       }
 
       let upstreamJson: unknown;
@@ -628,6 +753,17 @@ export function createWorkerHandler(deps: WorkerDeps = {}) {
       const { text: assistantText, finishReason } =
         extractAssistantResult(upstreamJson);
       if (!assistantText) {
+        if (finishReason === 'length') {
+          emitLog('scan_error', 502, 'TRUNCATED_MODEL_OUTPUT', {
+            finishReason,
+            outputShape: 'empty_truncated',
+          });
+          return jsonResponse(502, {
+            error:
+              'Model response was cut off while reasoning. Retry with a clearer photo.',
+            code: 'TRUNCATED_MODEL_OUTPUT',
+          });
+        }
         emitLog('scan_error', 502, 'EMPTY_MODEL_OUTPUT', {
           finishReason,
           outputShape: 'empty',

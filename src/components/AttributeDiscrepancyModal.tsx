@@ -16,6 +16,7 @@ import {
 import { attributeSyncDiscrepancy } from '../db/repository';
 import {
   getTransactionAccountDeltas,
+  MAX_SAFE_AMOUNT,
   offsetIsoDate,
   roundCurrency,
 } from '../logic/allowance';
@@ -85,7 +86,15 @@ export function AttributeDiscrepancyModal({
     useState(false);
   const [confirmWiden, setConfirmWiden] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [errorSeq, setErrorSeq] = useState(0);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const dateInputRef = useRef<HTMLInputElement>(null);
+
+  const reportError = (msg: string) => {
+    setFormError(msg);
+    setErrorSeq((s) => s + 1);
+  };
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -180,9 +189,14 @@ export function AttributeDiscrepancyModal({
   })();
 
   const submitAttribution = async (keepOpen: boolean) => {
+    if (submittingRef.current) return;
     setFormError(null);
     if (!Number.isFinite(parsedNum) || parsedNum <= 0) {
-      setFormError('Enter a valid amount greater than ฿0.');
+      reportError('Enter a valid amount greater than ฿0.');
+      return;
+    }
+    if (parsedNum > MAX_SAFE_AMOUNT) {
+      reportError('Amount exceeds maximum supported limit.');
       return;
     }
     if (widensGap && !confirmWiden) {
@@ -190,6 +204,8 @@ export function AttributeDiscrepancyModal({
       return;
     }
 
+    submittingRef.current = true;
+    setIsSubmitting(true);
     try {
       const { undo } = await attributeSyncDiscrepancy(
         cycle,
@@ -207,7 +223,7 @@ export function AttributeDiscrepancyModal({
               : txType === 'income'
                 ? incomeAffectsBudget
                 : false,
-          tag: tag || undefined,
+          tag: txType === 'transfer' ? undefined : tag || undefined,
           note: note.trim() || undefined,
           effectiveDate,
         }
@@ -236,15 +252,18 @@ export function AttributeDiscrepancyModal({
       setTag('');
       setConfirmWiden(false);
     } catch (err) {
-      setFormError(
+      reportError(
         err instanceof Error ? err.message : 'Unable to attribute discrepancy.'
       );
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
   return (
     <div
-      className="fixed inset-0 bg-black/60 flex items-end md:items-center justify-center z-50"
+      className="animate-backdrop-in fixed inset-0 bg-black/60 backdrop-blur-[2px] flex items-end md:items-center justify-center z-50"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -257,8 +276,12 @@ export function AttributeDiscrepancyModal({
           e.preventDefault();
           void submitAttribution(false);
         }}
-        className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-slate-900 rounded-t-3xl md:rounded-3xl p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-4 border border-slate-800"
+        className="animate-sheet-up md:animate-modal-pop w-full max-w-md max-h-[90dvh] overflow-y-auto bg-slate-900 rounded-t-3xl md:rounded-3xl p-5 pt-3 md:pt-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-4 border border-slate-800 shadow-2xl"
       >
+        <div
+          aria-hidden="true"
+          className="md:hidden w-10 h-1 rounded-full bg-slate-700/80 mx-auto"
+        />
         <div className="flex items-center justify-between gap-2">
           <div>
             <span
@@ -351,8 +374,9 @@ export function AttributeDiscrepancyModal({
 
         {formError && (
           <div
+            key={errorSeq}
             role="alert"
-            className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-200 flex items-center gap-2"
+            className="animate-shake rounded-xl bg-rose-500/15 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-200 flex items-center gap-2"
           >
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
             <span>{formError}</span>
@@ -531,24 +555,30 @@ export function AttributeDiscrepancyModal({
           <button
             type="button"
             onClick={onClose}
-            className="px-4 h-12 rounded-xl bg-slate-800 font-semibold text-sm"
+            className="btn-press px-4 h-12 rounded-xl bg-slate-800 font-semibold text-sm"
           >
             Cancel
           </button>
           {!fullyExplainedAfter && (
             <button
               type="button"
+              disabled={isSubmitting}
               onClick={() => void submitAttribution(true)}
-              className="flex-1 h-12 rounded-xl bg-slate-800 border border-emerald-500/40 text-emerald-300 font-semibold text-xs px-2"
+              className="btn-press flex-1 h-12 rounded-xl bg-slate-800 border border-emerald-500/40 text-emerald-300 font-semibold text-xs px-2 disabled:opacity-50"
             >
               {confirmWiden ? 'Confirm + More' : 'Save & Add More'}
             </button>
           )}
           <button
             type="submit"
-            className="flex-1 h-12 rounded-xl bg-emerald-500 text-slate-950 font-bold text-sm"
+            disabled={isSubmitting}
+            className="btn-press flex-1 h-12 rounded-xl bg-emerald-500 text-slate-950 font-bold text-sm disabled:opacity-50"
           >
-            {confirmWiden ? 'Confirm & Done' : 'Save & Done'}
+            {isSubmitting
+              ? 'Saving...'
+              : confirmWiden
+                ? 'Confirm & Done'
+                : 'Save & Done'}
           </button>
         </div>
       </form>

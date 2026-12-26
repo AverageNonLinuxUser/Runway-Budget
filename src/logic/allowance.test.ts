@@ -78,6 +78,7 @@ describe('allowance logic', () => {
       expect(offsetIsoDate('2026-03-01', -1)).toBe('2026-02-28');
       expect(offsetIsoDate('2024-03-01', -1)).toBe('2024-02-29');
       expect(offsetIsoDate('2026-12-31', 1)).toBe('2027-01-01');
+      expect(offsetIsoDate('not-a-date', 0)).toBe(getLocalDateString(0));
     });
   });
 
@@ -210,6 +211,28 @@ describe('allowance logic', () => {
       ]);
       expect(nonBudgetSync.onHand).toBe(800);
       expect(nonBudgetSync.remainingBudget).toBe(3000);
+
+      // Positive ungrouped legacy sync_adjustment must never inflate spending budget
+      const positiveUngroupedSync = computeBalances(cycle, [
+        makeTx({
+          type: 'sync_adjustment',
+          account: 'on_hand',
+          amount: 500,
+          affectsBudget: true,
+        }),
+      ]);
+      expect(positiveUngroupedSync.onHand).toBe(1500);
+      expect(positiveUngroupedSync.remainingBudget).toBe(3000);
+      expect(
+        computeSyncBudgetDeduction([
+          makeTx({
+            type: 'sync_adjustment',
+            account: 'on_hand',
+            amount: 500,
+            affectsBudget: true,
+          }),
+        ])
+      ).toBe(0);
     });
 
     it('allows pre-cycle spend with affectsBudget=false to deduct account balance without shrinking cycle budget', () => {

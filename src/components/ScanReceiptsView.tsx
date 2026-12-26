@@ -25,7 +25,10 @@ import {
   getMistralApiKey,
   getMistralModel,
   MAX_RECEIPT_PHOTOS,
+  MISTRAL_MODEL_PRESETS,
   runReceiptScanQueue,
+  setMistralApiKey,
+  setMistralModel,
   validateBatchBalances,
   type CompressedReceiptPhoto,
   type PhotoScanStatus,
@@ -53,8 +56,9 @@ export function ScanReceiptsView({
   onSaved,
   onNotify,
 }: ScanReceiptsViewProps) {
-  const [apiKey] = useState(() => getMistralApiKey());
-  const [model] = useState(() => getMistralModel());
+  const [apiKey, setApiKey] = useState(() => getMistralApiKey());
+  const [inlineKeyInput, setInlineKeyInput] = useState('');
+  const [model, setModel] = useState(() => getMistralModel());
 
   const [photos, setPhotos] = useState<CompressedReceiptPhoto[]>([]);
   const [photoStatuses, setPhotoStatuses] = useState<
@@ -73,6 +77,22 @@ export function ScanReceiptsView({
   const galleryInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
+  const fileSigByPhotoIdRef = useRef<Map<string, string>>(new Map());
+
+  const handleSaveInlineKey = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = inlineKeyInput.trim();
+    if (!cleaned) return;
+    setMistralApiKey(cleaned);
+    setApiKey(cleaned);
+    setInlineKeyInput('');
+    onNotify('Mistral API key saved');
+  };
+
+  const handleSelectModel = (nextModel: string) => {
+    setMistralModel(nextModel);
+    setModel(nextModel);
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -96,11 +116,38 @@ export function ScanReceiptsView({
       return;
     }
 
-    const toProcess = fileList.slice(0, remainingSlots);
-    if (fileList.length > remainingSlots) {
-      setNotice(
+    const existingSigs = new Set(fileSigByPhotoIdRef.current.values());
+    const uniqueFiles: File[] = [];
+    let skippedDupes = 0;
+    for (const file of fileList) {
+      const sig = `${file.name}:${file.size}:${file.lastModified}`;
+      if (existingSigs.has(sig)) {
+        skippedDupes += 1;
+        continue;
+      }
+      existingSigs.add(sig);
+      uniqueFiles.push(file);
+    }
+
+    if (uniqueFiles.length === 0) {
+      setNotice('That photo is already added.');
+      return;
+    }
+
+    const toProcess = uniqueFiles.slice(0, remainingSlots);
+    const notices: string[] = [];
+    if (skippedDupes > 0) {
+      notices.push(
+        `Skipped ${skippedDupes} duplicate ${skippedDupes === 1 ? 'photo' : 'photos'}.`
+      );
+    }
+    if (uniqueFiles.length > remainingSlots) {
+      notices.push(
         `Added first ${remainingSlots} photo${remainingSlots === 1 ? '' : 's'} (max ${MAX_RECEIPT_PHOTOS}).`
       );
+    }
+    if (notices.length > 0) {
+      setNotice(notices.join(' '));
     }
 
     setCompressing({ done: 0, total: toProcess.length });
@@ -113,6 +160,16 @@ export function ScanReceiptsView({
       );
       if (!mountedRef.current) return;
       if (compressed.length > 0) {
+        const sigsByName = new Map(
+          toProcess.map((f) => [
+            f.name || 'receipt.jpg',
+            `${f.name}:${f.size}:${f.lastModified}`,
+          ])
+        );
+        for (const p of compressed) {
+          const sig = sigsByName.get(p.name);
+          if (sig) fileSigByPhotoIdRef.current.set(p.id, sig);
+        }
         setPhotos((prev) => [...prev, ...compressed].slice(0, MAX_RECEIPT_PHOTOS));
       }
       if (errors.length > 0) {
@@ -124,6 +181,7 @@ export function ScanReceiptsView({
   };
 
   const removePhoto = (photoId: string) => {
+    fileSigByPhotoIdRef.current.delete(photoId);
     setPhotos((prev) => prev.filter((p) => p.id !== photoId));
     setPhotoStatuses((prev) => {
       const next = { ...prev };
@@ -220,10 +278,15 @@ export function ScanReceiptsView({
 
   const handleClearAll = () => {
     abortRef.current?.abort();
+    fileSigByPhotoIdRef.current.clear();
     setPhotos([]);
     setPhotoStatuses({});
     setDrafts([]);
     setNotice(null);
+  };
+
+  const setAllDraftAccounts = (account: Account) => {
+    setDrafts((prev) => prev.map((d) => ({ ...d, account })));
   };
 
   const validation = useMemo(
@@ -331,25 +394,74 @@ export function ScanReceiptsView({
         )}
       </div>
 
-      {/* Missing API Key State */}
-      {!apiKey && (
-        <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 flex items-center justify-between gap-3">
-          <div className="space-y-0.5">
-            <p className="text-sm font-semibold text-slate-100">
-              Mistral API key needed
-            </p>
-            <p className="text-xs text-slate-400">
-              Add your key in Configs to scan receipts.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenConfigs}
-            className="h-9 px-3.5 rounded-xl bg-emerald-500 text-slate-950 text-xs font-bold flex items-center gap-1.5 shrink-0"
-          >
-            <Settings className="w-3.5 h-3.5" /> Configs
-          </button>
+      {/* Inline Model Switcher Pills */}
+      {apiKey && (
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          {MISTRAL_MODEL_PRESETS.map((preset) => (
+            <button
+              type="button"
+              key={preset.id}
+              disabled={scanning}
+              onClick={() => handleSelectModel(preset.id)}
+              className={`btn-press px-2.5 py-1.5 rounded-full text-[11px] font-semibold border shrink-0 disabled:opacity-50 ${
+                model === preset.id
+                  ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300'
+                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {preset.label}
+            </button>
+          ))}
+          {!MISTRAL_MODEL_PRESETS.some((p) => p.id === model) && (
+            <span className="px-2.5 py-1.5 rounded-full text-[11px] font-mono font-semibold border bg-emerald-500/20 border-emerald-500/60 text-emerald-300 shrink-0">
+              {model}
+            </span>
+          )}
         </div>
+      )}
+
+      {/* Missing API Key State (with inline quick-save) */}
+      {!apiKey && (
+        <form
+          onSubmit={handleSaveInlineKey}
+          className="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-sm font-semibold text-slate-100">
+                Mistral API key needed
+              </p>
+              <p className="text-xs text-slate-400">
+                Stored on this device only. Excluded from backups.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenConfigs}
+              className="btn-press h-8 px-3 rounded-xl bg-slate-800 text-slate-200 text-xs font-semibold flex items-center gap-1.5 shrink-0"
+            >
+              <Settings className="w-3.5 h-3.5" /> Configs
+            </button>
+          </div>
+          <div className="flex gap-2">
+            <input
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="Paste Mistral API key"
+              value={inlineKeyInput}
+              onChange={(e) => setInlineKeyInput(e.target.value)}
+              className="flex-1 min-w-0 rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs font-mono focus:outline-none focus:border-emerald-500"
+            />
+            <button
+              type="submit"
+              disabled={!inlineKeyInput.trim()}
+              className="btn-press h-9 px-3.5 rounded-xl bg-emerald-500 text-slate-950 text-xs font-bold shrink-0 disabled:opacity-40"
+            >
+              Save Key
+            </button>
+          </div>
+        </form>
       )}
 
       {/* Capture Card */}
@@ -410,10 +522,12 @@ export function ScanReceiptsView({
           {notice && (
             <div
               role="alert"
-              className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-xs text-amber-200 flex items-center gap-2"
+              className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-xs text-amber-200 flex items-start gap-2"
             >
-              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
-              <span>{notice}</span>
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <span className="min-w-0 break-words leading-relaxed select-text">
+                {notice}
+              </span>
             </div>
           )}
 
@@ -506,7 +620,7 @@ export function ScanReceiptsView({
           {statusEntries.map(({ photo, status }) => (
             <div
               key={photo.id}
-              className={`rounded-xl border p-2.5 flex items-center gap-2.5 text-xs ${
+              className={`rounded-xl border p-2.5 flex items-start gap-2.5 text-xs ${
                 status.state === 'error'
                   ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
                   : 'bg-slate-900 border-slate-800 text-slate-300'
@@ -517,27 +631,29 @@ export function ScanReceiptsView({
                 alt={photo.name}
                 className="w-9 h-9 rounded-lg object-cover shrink-0 border border-slate-800"
               />
-              <span className="flex-1 min-w-0 truncate">
+              <p className="flex-1 min-w-0 whitespace-pre-wrap break-words leading-relaxed select-text">
                 {status.state === 'error'
                   ? status.message
                   : 'No receipt found in photo.'}
-              </span>
-              <button
-                type="button"
-                disabled={scanning}
-                onClick={() => handleRetryPhoto(photo.id)}
-                className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-100 font-semibold flex items-center gap-1 shrink-0 disabled:opacity-40"
-              >
-                <RotateCw className="w-3 h-3" /> Retry
-              </button>
-              <button
-                type="button"
-                onClick={() => dismissPhotoStatus(photo.id)}
-                aria-label="Dismiss"
-                className="p-1 text-slate-400 hover:text-slate-200 shrink-0"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+              </p>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={scanning}
+                  onClick={() => handleRetryPhoto(photo.id)}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-100 font-semibold flex items-center gap-1 shrink-0 disabled:opacity-40"
+                >
+                  <RotateCw className="w-3 h-3" /> Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={() => dismissPhotoStatus(photo.id)}
+                  aria-label="Dismiss"
+                  className="p-1 text-slate-400 hover:text-slate-200 shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
           ))}
         </div>
@@ -546,14 +662,34 @@ export function ScanReceiptsView({
       {/* Review Entry Cards */}
       {drafts.length > 0 && (
         <section className="space-y-2.5">
-          <div className="flex items-center justify-between px-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
             <h2 className="text-xs uppercase tracking-wider text-slate-400 font-semibold">
               Review ({includedDrafts.length}/{drafts.length})
             </h2>
-            <span className="text-xs text-slate-400 tabular-nums">
-              Cash ฿{validation.onHandAvailable.toLocaleString()} · Bank ฿
-              {validation.bankAvailable.toLocaleString()}
-            </span>
+            <div className="flex items-center gap-2">
+              {drafts.length > 1 && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setAllDraftAccounts('on_hand')}
+                    className="btn-press px-2 py-0.5 rounded-lg bg-slate-800 text-[10px] font-semibold text-slate-300 hover:text-white"
+                  >
+                    All Cash
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAllDraftAccounts('bank')}
+                    className="btn-press px-2 py-0.5 rounded-lg bg-slate-800 text-[10px] font-semibold text-slate-300 hover:text-white"
+                  >
+                    All Bank
+                  </button>
+                </div>
+              )}
+              <span className="text-xs text-slate-400 tabular-nums">
+                Cash ฿{validation.onHandAvailable.toLocaleString()} · Bank ฿
+                {validation.bankAvailable.toLocaleString()}
+              </span>
+            </div>
           </div>
 
           {drafts.map((draft) => {
@@ -674,12 +810,15 @@ export function ScanReceiptsView({
                     onChange={(e) => {
                       const nextDate = e.target.value;
                       if (!nextDate) return;
+                      const wasPreCycle = draft.effectiveDate < cycle.startDate;
+                      const nextIsPreCycle = nextDate < cycle.startDate;
                       updateDraft(draft.id, {
                         effectiveDate: nextDate,
-                        affectsBudget:
-                          nextDate < cycle.startDate
-                            ? false
-                            : draft.affectsBudget,
+                        affectsBudget: nextIsPreCycle
+                          ? wasPreCycle
+                            ? draft.affectsBudget
+                            : false
+                          : true,
                       });
                     }}
                     className="flex-1 min-w-0 rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs"

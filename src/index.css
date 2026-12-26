@@ -1,5 +1,10 @@
 @import "tailwindcss";
 
+html {
+  color-scheme: dark;
+  -webkit-font-smoothing: antialiased;
+}
+
 html,
 body,
 #root {
@@ -8,4 +13,170 @@ body,
   min-height: 100dvh;
   background-color: #020617;
   color: #f1f5f9;
+}
+
+button,
+a,
+input,
+select,
+textarea,
+label {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+@keyframes runway-view-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes runway-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes runway-sheet-up {
+  from {
+    opacity: 0.7;
+    transform: translateY(22px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes runway-modal-pop {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes runway-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes runway-toast-bar {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes runway-bar-grow {
+  from {
+    transform: scaleY(0);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes runway-shake {
+  0%, 100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-5px);
+  }
+  40% {
+    transform: translateX(5px);
+  }
+  60% {
+    transform: translateX(-3px);
+  }
+  80% {
+    transform: translateX(3px);
+  }
+}
+
+.animate-view-in {
+  animation: runway-view-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-backdrop-in {
+  animation: runway-backdrop-in 160ms ease-out both;
+}
+
+.animate-sheet-up {
+  animation: runway-sheet-up 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-modal-pop {
+  animation: runway-modal-pop 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-toast-in {
+  animation: runway-toast-in 220ms cubic-bezier(0.22, 1.15, 0.36, 1) both;
+}
+
+.animate-toast-bar {
+  transform-origin: left;
+  animation: runway-toast-bar 5000ms linear forwards;
+}
+
+.animate-bar-grow {
+  transform-origin: bottom;
+  animation: runway-bar-grow 380ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-shake {
+  animation: runway-shake 260ms ease-in-out both;
+}
+
+.btn-press {
+  transition:
+    transform 110ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
+}
+
+.btn-press:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-view-in,
+  .animate-backdrop-in,
+  .animate-sheet-up,
+  .animate-modal-pop,
+  .animate-toast-in,
+  .animate-toast-bar,
+  .animate-bar-grow,
+  .animate-shake {
+    animation: none !important;
+  }
+
+  .btn-press {
+    transition: none !important;
+  }
+
+  .btn-press:active:not(:disabled) {
+    transform: none !important;
+  }
 }

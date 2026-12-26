@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { type BudgetCycle } from '../db/schema';
 import { deleteSyncGroup, syncActualBalances } from '../db/repository';
-import { roundCurrency } from '../logic/allowance';
+import { MAX_SAFE_AMOUNT, roundCurrency } from '../logic/allowance';
 
 interface SyncBalancesModalProps {
   cycle: BudgetCycle;
@@ -27,6 +27,8 @@ export function SyncBalancesModal({
   const [syncCash, setSyncCash] = useState(String(Math.max(0, currentOnHand)));
   const [syncBank, setSyncBank] = useState(String(Math.max(0, currentBank)));
   const [syncDeductsBudget, setSyncDeductsBudget] = useState(true);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -41,13 +43,15 @@ export function SyncBalancesModal({
   const parsedCash = Number(syncCash);
   const parsedBank = Number(syncBank);
   const hasNegativeInput = parsedCash < 0 || parsedBank < 0;
-  const safeCash = Math.max(
-    0,
-    roundCurrency(Number.isFinite(parsedCash) ? parsedCash : 0)
+  const exceedsMaxAmount =
+    parsedCash > MAX_SAFE_AMOUNT || parsedBank > MAX_SAFE_AMOUNT;
+  const safeCash = Math.min(
+    MAX_SAFE_AMOUNT,
+    Math.max(0, roundCurrency(Number.isFinite(parsedCash) ? parsedCash : 0))
   );
-  const safeBank = Math.max(
-    0,
-    roundCurrency(Number.isFinite(parsedBank) ? parsedBank : 0)
+  const safeBank = Math.min(
+    MAX_SAFE_AMOUNT,
+    Math.max(0, roundCurrency(Number.isFinite(parsedBank) ? parsedBank : 0))
   );
   const cashDiff = roundCurrency(safeCash - currentOnHand);
   const bankDiff = roundCurrency(safeBank - currentBank);
@@ -58,14 +62,21 @@ export function SyncBalancesModal({
 
   const handleSync = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     if (hasNegativeInput) {
       onNotify('Account balances cannot be negative');
+      return;
+    }
+    if (exceedsMaxAmount) {
+      onNotify('Balance exceeds maximum supported limit');
       return;
     }
     if (!hasDiscrepancy) {
       onClose();
       return;
     }
+    submittingRef.current = true;
+    setIsSubmitting(true);
     try {
       const syncGroupId = await syncActualBalances(
         cycle,
@@ -83,12 +94,15 @@ export function SyncBalancesModal({
       }
     } catch {
       onNotify('Unable to sync balances');
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
   return (
     <div
-      className="fixed inset-0 bg-black/60 flex items-center justify-center p-5 z-50"
+      className="animate-backdrop-in fixed inset-0 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-5 z-50"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -98,7 +112,7 @@ export function SyncBalancesModal({
         aria-modal="true"
         aria-labelledby="sync-modal-title"
         onSubmit={handleSync}
-        className="w-full max-w-sm max-h-[90dvh] overflow-y-auto bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4"
+        className="animate-modal-pop w-full max-w-sm max-h-[90dvh] overflow-y-auto bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 shadow-2xl"
       >
         <h2 id="sync-modal-title" className="text-lg font-bold">
           Sync Actual Balances
@@ -204,20 +218,28 @@ export function SyncBalancesModal({
           <button
             type="button"
             onClick={onClose}
-            className="flex-1 h-12 rounded-xl bg-slate-800 font-semibold"
+            className="btn-press flex-1 h-12 rounded-xl bg-slate-800 font-semibold"
           >
             Cancel
           </button>
           <button
             type="submit"
-            disabled={!hasDiscrepancy || hasNegativeInput}
-            className={`flex-1 h-12 rounded-xl font-bold transition ${
-              !hasDiscrepancy || hasNegativeInput
+            disabled={
+              isSubmitting ||
+              !hasDiscrepancy ||
+              hasNegativeInput ||
+              exceedsMaxAmount
+            }
+            className={`btn-press flex-1 h-12 rounded-xl font-bold ${
+              isSubmitting ||
+              !hasDiscrepancy ||
+              hasNegativeInput ||
+              exceedsMaxAmount
                 ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
                 : 'bg-emerald-500 text-slate-950'
             }`}
           >
-            Update
+            {isSubmitting ? 'Updating...' : 'Update'}
           </button>
         </div>
       </form>

@@ -4,6 +4,8 @@ import {
   type Transaction,
 } from '../db/schema';
 
+export const MAX_SAFE_AMOUNT = 1_000_000_000;
+
 export function roundCurrency(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
@@ -39,8 +41,11 @@ export function getLocalDateString(offsetDays = 0, baseDate = new Date()): strin
 }
 
 export function offsetIsoDate(isoDate: string, offsetDays: number): string {
+  if (!isValidIsoDate(isoDate)) {
+    return getLocalDateString(offsetDays);
+  }
   const [y, m, d] = isoDate.split('-').map(Number);
-  const dt = new Date(y, m - 1, d);
+  const dt = new Date(y, m - 1, d, 12, 0, 0);
   return getLocalDateString(offsetDays, dt);
 }
 
@@ -219,7 +224,7 @@ export function computeBalances(cycle: BudgetCycle, txs: Transaction[]) {
           curr.netSatang += amtSatang;
           if (tx.affectsBudget) curr.affectsBudget = true;
         }
-      } else if (tx.affectsBudget) {
+      } else if (tx.affectsBudget && amtSatang < 0) {
         remainingBudgetSatang += amtSatang;
       }
     } else if (tx.type === 'transfer' && tx.toAccount) {

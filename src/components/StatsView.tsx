@@ -64,14 +64,14 @@ export function StatsView({
     const avgDailySpend =
       daysElapsed > 0 ? Math.round(totalBudgetUsed / daysElapsed) : 0;
 
-    const budgetUsedPct = Math.min(
-      100,
+    const rawBudgetUsedPct =
       effectiveBudgetCap > 0
         ? Math.round((totalBudgetUsed / safeCapForPct) * 100)
         : totalBudgetUsed > 0
           ? 100
-          : 0
-    );
+          : 0;
+    const budgetBarWidthPct = Math.min(100, Math.max(0, rawBudgetUsedPct));
+    const isOverBudget = totalBudgetUsed > effectiveBudgetCap;
     const timeElapsedPct = Math.min(
       100,
       Math.round((daysElapsed / totalDays) * 100)
@@ -122,7 +122,9 @@ export function StatsView({
       totalBudgetUsed,
       effectiveBudgetCap,
       avgDailySpend,
-      budgetUsedPct,
+      rawBudgetUsedPct,
+      budgetBarWidthPct,
+      isOverBudget,
       timeElapsedPct,
       daysElapsed,
       totalDays,
@@ -134,7 +136,27 @@ export function StatsView({
     };
   }, [cycle, transactions, lockedAllowance, today]);
 
-  const isOnTrack = stats.budgetUsedPct <= stats.timeElapsedPct;
+  const isOnTrack =
+    !stats.isOverBudget && stats.rawBudgetUsedPct <= stats.timeElapsedPct;
+  const pacingLabel = stats.isOverBudget
+    ? 'Over Budget'
+    : isOnTrack
+      ? 'On Track'
+      : 'Ahead of Pace';
+  const pacingBadgeClass = stats.isOverBudget
+    ? 'bg-rose-500/15 text-rose-300'
+    : isOnTrack
+      ? 'bg-emerald-500/15 text-emerald-300'
+      : 'bg-amber-500/15 text-amber-300';
+  const pacingBarClass = stats.isOverBudget
+    ? 'bg-rose-500'
+    : isOnTrack
+      ? 'bg-emerald-500'
+      : 'bg-amber-400';
+  const limitLinePct =
+    lockedAllowance > 0 && lockedAllowance <= stats.maxDaySpend
+      ? Math.round((lockedAllowance / stats.maxDaySpend) * 100)
+      : null;
 
   return (
     <div className="space-y-5">
@@ -145,13 +167,9 @@ export function StatsView({
             Budget Pacing
           </h2>
           <span
-            className={`text-xs font-semibold px-2.5 py-0.5 rounded-full ${
-              isOnTrack
-                ? 'bg-emerald-500/15 text-emerald-300'
-                : 'bg-amber-500/15 text-amber-300'
-            }`}
+            className={`text-xs font-semibold px-2.5 py-0.5 rounded-full ${pacingBadgeClass}`}
           >
-            {isOnTrack ? 'On Track' : 'Ahead of Pace'}
+            {pacingLabel}
           </span>
         </div>
 
@@ -162,15 +180,13 @@ export function StatsView({
               <span className="tabular-nums font-medium">
                 ฿{stats.totalBudgetUsed.toLocaleString()} / ฿
                 {stats.effectiveBudgetCap.toLocaleString()} (
-                {stats.budgetUsedPct}%)
+                {stats.rawBudgetUsedPct}%)
               </span>
             </div>
             <div className="h-2.5 rounded-full bg-slate-950 overflow-hidden">
               <div
-                className={`h-full rounded-full transition-all ${
-                  isOnTrack ? 'bg-emerald-500' : 'bg-amber-400'
-                }`}
-                style={{ width: `${stats.budgetUsedPct}%` }}
+                className={`h-full rounded-full transition-all duration-500 ease-out ${pacingBarClass}`}
+                style={{ width: `${stats.budgetBarWidthPct}%` }}
               />
             </div>
           </div>
@@ -185,7 +201,7 @@ export function StatsView({
             </div>
             <div className="h-2.5 rounded-full bg-slate-950 overflow-hidden">
               <div
-                className="h-full rounded-full bg-slate-600 transition-all"
+                className="h-full rounded-full bg-slate-600 transition-all duration-500 ease-out"
                 style={{ width: `${stats.timeElapsedPct}%` }}
               />
             </div>
@@ -219,8 +235,19 @@ export function StatsView({
           </span>
         </div>
 
-        <div className="h-36 flex items-end justify-between gap-2 pt-4">
-          {stats.last7Days.map((day) => {
+        <div className="relative h-36 flex items-end justify-between gap-2 pt-4">
+          {limitLinePct !== null && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-9 bottom-6"
+            >
+              <div
+                className="absolute inset-x-0 border-t border-dashed border-emerald-400/35"
+                style={{ bottom: `${limitLinePct}%` }}
+              />
+            </div>
+          )}
+          {stats.last7Days.map((day, idx) => {
             const heightPct = Math.round(
               (day.amount / stats.maxDaySpend) * 100
             );
@@ -229,7 +256,7 @@ export function StatsView({
             return (
               <div
                 key={day.date}
-                className="flex-1 min-w-0 flex flex-col items-center gap-1.5 h-full justify-end"
+                className="relative z-10 flex-1 min-w-0 flex flex-col items-center gap-1.5 h-full justify-end"
               >
                 <span
                   title={
@@ -241,11 +268,12 @@ export function StatsView({
                 </span>
                 <div className="w-full flex-1 flex items-end bg-slate-950/60 rounded-lg overflow-hidden p-0.5">
                   <div
-                    className={`w-full rounded-md transition-all ${
+                    className={`animate-bar-grow w-full rounded-md transition-all duration-500 ease-out ${
                       overLimit ? 'bg-rose-400' : 'bg-emerald-500'
                     }`}
                     style={{
                       height: `${Math.max(heightPct, day.amount > 0 ? 6 : 0)}%`,
+                      animationDelay: `${idx * 35}ms`,
                     }}
                   />
                 </div>

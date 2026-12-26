@@ -22,6 +22,7 @@ import {
 import {
   computeBalances,
   deriveSyncDiscrepancyGroups,
+  MAX_SAFE_AMOUNT,
   offsetIsoDate,
   roundCurrency,
 } from '../logic/allowance';
@@ -51,6 +52,9 @@ export function TransactionModal({
 }: TransactionModalProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [errorSeq, setErrorSeq] = useState(0);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [txType, setTxType] = useState<TxType>(editingTx?.type ?? 'spend');
   const [account, setAccount] = useState<Account>(
     editingTx?.account ?? presetAccount ?? settings.defaultAccount ?? 'on_hand'
@@ -74,6 +78,17 @@ export function TransactionModal({
       : false
   );
   const dateInputRef = useRef<HTMLInputElement>(null);
+
+  const reportError = (msg: string) => {
+    setFormError(msg);
+    setErrorSeq((s) => s + 1);
+  };
+
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const timer = window.setTimeout(() => setConfirmDelete(false), 3500);
+    return () => window.clearTimeout(timer);
+  }, [confirmDelete]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -122,9 +137,12 @@ export function TransactionModal({
 
   const handleSaveLog = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     setFormError(null);
 
     if (editingTx && editingTx.type === 'sync_adjustment') {
+      submittingRef.current = true;
+      setIsSubmitting(true);
       try {
         const previousCopy = { ...editingTx };
         const linkedGroup = editingTx.syncGroupId
@@ -147,16 +165,23 @@ export function TransactionModal({
         onClose();
         onNotify('Entry updated', () => restoreTransaction(cycle, previousCopy));
       } catch (err) {
-        setFormError(
+        reportError(
           err instanceof Error ? err.message : 'Unable to update entry.'
         );
+      } finally {
+        submittingRef.current = false;
+        setIsSubmitting(false);
       }
       return;
     }
 
     const num = roundCurrency(Number(amount));
     if (!Number.isFinite(num) || num <= 0) {
-      setFormError('Enter a valid amount greater than ฿0.');
+      reportError('Enter a valid amount greater than ฿0.');
+      return;
+    }
+    if (num > MAX_SAFE_AMOUNT) {
+      reportError('Amount exceeds maximum supported limit.');
       return;
     }
 
@@ -167,7 +192,7 @@ export function TransactionModal({
     ) {
       const accLabel =
         account === 'on_hand' ? 'On-Hand Cash' : 'Bank Account';
-      setFormError(
+      reportError(
         `Insufficient ${accLabel} balance (฿${availableForSelectedAccount.toLocaleString()} available).`
       );
       return;
@@ -191,11 +216,13 @@ export function TransactionModal({
           : txType === 'income'
             ? incomeAffectsBudget
             : false,
-      tag: tag || undefined,
+      tag: txType === 'transfer' ? undefined : tag || undefined,
       note: note.trim() || undefined,
       effectiveDate,
     };
 
+    submittingRef.current = true;
+    setIsSubmitting(true);
     try {
       if (editingTx) {
         const previousCopy = { ...editingTx };
@@ -210,18 +237,23 @@ export function TransactionModal({
         });
       }
     } catch (err) {
-      setFormError(
+      reportError(
         err instanceof Error ? err.message : 'Unable to save entry.'
       );
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
   const handleDelete = async () => {
-    if (!editingTx) return;
+    if (!editingTx || submittingRef.current) return;
     if (!confirmDelete) {
       setConfirmDelete(true);
       return;
     }
+    submittingRef.current = true;
+    setIsSubmitting(true);
     try {
       const deletedCopy = await deleteTransaction(cycle, editingTx.id);
       onClose();
@@ -230,12 +262,15 @@ export function TransactionModal({
       }
     } catch {
       onNotify('Unable to delete entry');
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
   return (
     <div
-      className="fixed inset-0 bg-black/60 flex items-end md:items-center justify-center z-50"
+      className="animate-backdrop-in fixed inset-0 bg-black/60 backdrop-blur-[2px] flex items-end md:items-center justify-center z-50"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -245,8 +280,12 @@ export function TransactionModal({
         aria-modal="true"
         aria-labelledby="transaction-modal-title"
         onSubmit={handleSaveLog}
-        className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-slate-900 rounded-t-3xl md:rounded-3xl p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-4 border border-slate-800"
+        className="animate-sheet-up md:animate-modal-pop w-full max-w-md max-h-[90dvh] overflow-y-auto bg-slate-900 rounded-t-3xl md:rounded-3xl p-5 pt-3 md:pt-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-4 border border-slate-800 shadow-2xl"
       >
+        <div
+          aria-hidden="true"
+          className="md:hidden w-10 h-1 rounded-full bg-slate-700/80 mx-auto"
+        />
         <div className="flex items-center justify-between">
           <span
             id="transaction-modal-title"
@@ -257,8 +296,9 @@ export function TransactionModal({
           {editingTx && (
             <button
               type="button"
+              disabled={isSubmitting}
               onClick={handleDelete}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+              className={`btn-press flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50 ${
                 confirmDelete
                   ? 'bg-rose-500 text-white'
                   : 'bg-rose-500/15 text-rose-300'
@@ -269,6 +309,13 @@ export function TransactionModal({
             </button>
           )}
         </div>
+
+        {editingTx?.attributedFromSyncGroupId && (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[11px] text-amber-200/90">
+            Attributed from Balance Sync — editing adjusts remaining sync
+            discrepancy while keeping live balances locked.
+          </div>
+        )}
 
         {editingTx?.type === 'sync_adjustment' ? (
           <div className="rounded-xl bg-slate-950 border border-slate-800 p-4 space-y-2.5">
@@ -377,8 +424,9 @@ export function TransactionModal({
 
         {formError && (
           <div
+            key={errorSeq}
             role="alert"
-            className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-200 flex items-center gap-2"
+            className="animate-shake rounded-xl bg-rose-500/15 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-200 flex items-center gap-2"
           >
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
             <span>{formError}</span>
@@ -511,22 +559,24 @@ export function TransactionModal({
               </label>
             )}
 
-            <div className="flex gap-2 overflow-x-auto pb-1">
-              {settings.tags.map((t) => (
-                <button
-                  type="button"
-                  key={t}
-                  onClick={() => setTag(tag === t ? '' : t)}
-                  className={`px-3 py-1.5 rounded-full text-xs font-medium shrink-0 ${
-                    tag === t
-                      ? 'bg-emerald-500 text-slate-950'
-                      : 'bg-slate-800 text-slate-300'
-                  }`}
-                >
-                  {t}
-                </button>
-              ))}
-            </div>
+            {txType !== 'transfer' && (
+              <div className="flex gap-2 overflow-x-auto pb-1">
+                {settings.tags.map((t) => (
+                  <button
+                    type="button"
+                    key={t}
+                    onClick={() => setTag(tag === t ? '' : t)}
+                    className={`btn-press px-3 py-1.5 rounded-full text-xs font-medium shrink-0 ${
+                      tag === t
+                        ? 'bg-emerald-500 text-slate-950'
+                        : 'bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+            )}
           </>
         )}
 
@@ -534,15 +584,20 @@ export function TransactionModal({
           <button
             type="button"
             onClick={onClose}
-            className="flex-1 h-12 rounded-xl bg-slate-800 font-semibold"
+            className="btn-press flex-1 h-12 rounded-xl bg-slate-800 font-semibold"
           >
             Cancel
           </button>
           <button
             type="submit"
-            className="flex-2 h-12 rounded-xl bg-emerald-500 text-slate-950 font-bold"
+            disabled={isSubmitting}
+            className="btn-press flex-2 h-12 rounded-xl bg-emerald-500 text-slate-950 font-bold disabled:opacity-50"
           >
-            {editingTx ? 'Save Changes' : 'Save'}
+            {isSubmitting
+              ? 'Saving...'
+              : editingTx
+                ? 'Save Changes'
+                : 'Save'}
           </button>
         </div>
       </form>

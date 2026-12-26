@@ -29,7 +29,13 @@ import {
   startNewCycle,
   updateCycleConfig,
 } from '../db/repository';
-import { getLocalDateString, roundCurrency } from '../logic/allowance';
+import {
+  getLocalDateString,
+  offsetIsoDate,
+  roundCurrency,
+} from '../logic/allowance';
+
+const MAX_IMPORT_BYTES = 10 * 1024 * 1024; // 10 MB safety ceiling
 import {
   clearMistralApiKey,
   getMistralApiKey,
@@ -82,10 +88,12 @@ export function ConfigsView({
   const [newCycleOpen, setNewCycleOpen] = useState(false);
   const [newBudget, setNewBudget] = useState('3000');
   const [newStartDate, setNewStartDate] = useState(today);
-  const [newEndDate, setNewEndDate] = useState(() => getLocalDateString(14));
+  const [newEndDate, setNewEndDate] = useState(() => offsetIsoDate(today, 14));
   const [carryOverBalances, setCarryOverBalances] = useState(true);
   const [newCash, setNewCash] = useState(String(Math.max(0, currentOnHand)));
   const [newBank, setNewBank] = useState(String(Math.max(0, currentBank)));
+  const [savingCycle, setSavingCycle] = useState(false);
+  const [startingCycle, setStartingCycle] = useState(false);
 
   // Preferences Form (derived directly from live Dexie settings)
   const tags = settings.tags;
@@ -178,6 +186,8 @@ export function ConfigsView({
 
   const handleSaveCycle = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingCycle) return;
+    setSavingCycle(true);
     try {
       const parsedBudget = Math.max(0, roundCurrency(Number(totalBudget) || 0));
       await updateCycleConfig(cycle.id, {
@@ -189,12 +199,19 @@ export function ConfigsView({
       onNotify('Cycle settings updated');
     } catch {
       onNotify('Unable to update cycle settings');
+    } finally {
+      setSavingCycle(false);
     }
   };
 
   const handleAddTag = async () => {
-    const cleaned = newTagInput.trim();
-    if (!cleaned || tags.includes(cleaned)) return;
+    const cleaned = newTagInput.replace(/\s+/g, ' ').trim();
+    if (
+      !cleaned ||
+      tags.some((t) => t.toLowerCase() === cleaned.toLowerCase())
+    ) {
+      return;
+    }
     try {
       const updated = [...tags, cleaned];
       setNewTagInput('');
@@ -245,11 +262,17 @@ export function ConfigsView({
     const file = e.target.files?.[0];
     if (!file) return;
     try {
+      if (file.size > MAX_IMPORT_BYTES) {
+        onNotify('Backup file exceeds 10 MB limit');
+        return;
+      }
       const text = await file.text();
       await importBackupJSON(text);
       onNotify('Backup restored');
-    } catch {
-      onNotify('Invalid backup file');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Invalid backup file'
+      );
     } finally {
       e.target.value = '';
     }
@@ -257,6 +280,8 @@ export function ConfigsView({
 
   const handleCreateNewCycle = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (startingCycle) return;
+    setStartingCycle(true);
     try {
       const safeNewStart = newStartDate > today ? today : newStartDate;
       const safeNewEnd = newEndDate < safeNewStart ? safeNewStart : newEndDate;
@@ -276,13 +301,13 @@ export function ConfigsView({
       onNotify('Started new budget cycle');
     } catch {
       onNotify('Unable to start new cycle');
+    } finally {
+      setStartingCycle(false);
     }
   };
 
-  const maxEditableStartDate = endDate < today ? endDate : today;
-  const baseMinEndDate = cycle.endDate < today ? cycle.endDate : today;
-  const minEditableEndDate =
-    startDate > baseMinEndDate ? startDate : baseMinEndDate;
+  const maxEditableStartDate = today;
+  const minEditableEndDate = startDate;
   const previewBufferReserve = roundCurrency(
     Math.max(0, Number(totalBudget) || 0) * (bufferPercent / 100)
   );
@@ -304,7 +329,7 @@ export function ConfigsView({
               setNewCash(String(Math.max(0, currentOnHand)));
               setNewBank(String(Math.max(0, currentBank)));
               setNewStartDate(today);
-              setNewEndDate(getLocalDateString(14));
+              setNewEndDate(offsetIsoDate(today, 14));
               setNewCycleOpen(true);
             }}
             className="text-xs font-semibold text-emerald-400 flex items-center gap-1"
@@ -386,9 +411,11 @@ export function ConfigsView({
 
         <button
           type="submit"
-          className="w-full py-2.5 rounded-xl bg-emerald-500 text-slate-950 font-semibold text-sm flex items-center justify-center gap-1.5"
+          disabled={savingCycle}
+          className="btn-press w-full py-2.5 rounded-xl bg-emerald-500 text-slate-950 font-semibold text-sm flex items-center justify-center gap-1.5 disabled:opacity-50"
         >
-          <Check className="w-4 h-4" /> Save Cycle Changes
+          <Check className="w-4 h-4" />
+          {savingCycle ? 'Saving...' : 'Save Cycle Changes'}
         </button>
       </form>
 
@@ -527,13 +554,13 @@ export function ConfigsView({
 
         <div className="space-y-2">
           <span className="text-xs text-slate-400 block">Vision Model</span>
-          <div className="grid grid-cols-3 gap-1.5">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             {MISTRAL_MODEL_PRESETS.map((preset) => (
               <button
                 type="button"
                 key={preset.id}
                 onClick={() => setMistralModelInput(preset.id)}
-                className={`p-2 rounded-xl border text-left transition ${
+                className={`btn-press p-2 rounded-xl border text-left ${
                   mistralModelInput.trim() === preset.id
                     ? 'bg-emerald-500/20 border-emerald-500 text-emerald-300'
                     : 'bg-slate-950 border-slate-800 text-slate-300'
@@ -668,7 +695,7 @@ export function ConfigsView({
       {/* New Cycle Modal */}
       {newCycleOpen && (
         <div
-          className="fixed inset-0 bg-black/60 flex items-center justify-center p-5 z-50"
+          className="animate-backdrop-in fixed inset-0 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-5 z-50"
           onClick={(e) => {
             if (e.target === e.currentTarget) setNewCycleOpen(false);
           }}
@@ -678,7 +705,7 @@ export function ConfigsView({
             aria-modal="true"
             aria-labelledby="new-cycle-modal-title"
             onSubmit={handleCreateNewCycle}
-            className="w-full max-w-sm max-h-[90dvh] overflow-y-auto bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4"
+            className="animate-modal-pop w-full max-w-sm max-h-[90dvh] overflow-y-auto bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 shadow-2xl"
           >
             <h3 id="new-cycle-modal-title" className="text-lg font-bold">
               Start New Cycle
@@ -722,7 +749,7 @@ export function ConfigsView({
                 <input
                   type="date"
                   value={newEndDate}
-                  min={today}
+                  min={newStartDate}
                   onChange={(e) => {
                     if (e.target.value) setNewEndDate(e.target.value);
                   }}
@@ -775,15 +802,16 @@ export function ConfigsView({
               <button
                 type="button"
                 onClick={() => setNewCycleOpen(false)}
-                className="flex-1 h-11 rounded-xl bg-slate-800 font-semibold text-sm"
+                className="btn-press flex-1 h-11 rounded-xl bg-slate-800 font-semibold text-sm"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="flex-1 h-11 rounded-xl bg-emerald-500 text-slate-950 font-bold text-sm"
+                disabled={startingCycle}
+                className="btn-press flex-1 h-11 rounded-xl bg-emerald-500 text-slate-950 font-bold text-sm disabled:opacity-50"
               >
-                Start Cycle
+                {startingCycle ? 'Starting...' : 'Start Cycle'}
               </button>
             </div>
           </form>

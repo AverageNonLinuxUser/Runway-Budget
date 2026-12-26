@@ -7,9 +7,14 @@ export const MISTRAL_MODEL_STORAGE = 'runway_mistral_model';
 export const DEFAULT_MISTRAL_MODEL = 'mistral-5-flash';
 export const MISTRAL_MODEL_PRESETS = [
   { id: 'mistral-5-flash', label: 'Mistral 5 Flash', note: 'Default · Best value' },
-  { id: 'mistral-small-2603', label: 'Small 2603', note: 'GA budget' },
+  { id: 'mistral-5-nano', label: 'Mistral 5 Nano', note: 'Fastest · Lowest cost' },
+  { id: 'mistral-small-2603', label: 'Small 2603', note: 'GA · Standard' },
   { id: 'mistral-large-4-0', label: 'Large 4.0', note: 'Max accuracy' },
 ] as const;
+
+const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|bmp|gif|heic|heif)$/i;
+const HEIC_EXT_REGEX = /\.(heic|heif)$/i;
+const BE_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 export const MISTRAL_MODEL_REGEX = /^[a-zA-Z0-9._:-]{1,64}$/;
 export const MAX_RECEIPT_PHOTOS = 5;
@@ -206,39 +211,69 @@ async function loadImageFallback(
 export async function compressReceiptImage(
   file: File
 ): Promise<CompressedReceiptPhoto> {
-  if (!file.type.startsWith('image/')) {
+  const isImageMime = file.type.startsWith('image/');
+  const isKnownImageExt = file.type === '' && IMAGE_EXT_REGEX.test(file.name);
+  if (!isImageMime && !isKnownImageExt) {
     throw new Error(`"${file.name}" is not a supported image.`);
   }
 
-  let source: CanvasImageSource;
-  let srcWidth: number;
-  let srcHeight: number;
-  let cleanup: () => void;
+  const isHeic =
+    HEIC_EXT_REGEX.test(file.name) ||
+    file.type === 'image/heic' ||
+    file.type === 'image/heif';
+
+  const loadWithFallback = async (): Promise<{
+    source: CanvasImageSource;
+    srcWidth: number;
+    srcHeight: number;
+    cleanup: () => void;
+  }> => {
+    try {
+      const loaded = await loadImageFallback(file);
+      return {
+        source: loaded.image,
+        srcWidth: loaded.image.naturalWidth || loaded.image.width,
+        srcHeight: loaded.image.naturalHeight || loaded.image.height,
+        cleanup: loaded.cleanup,
+      };
+    } catch (err) {
+      if (isHeic) {
+        throw new Error(
+          `Unable to decode "${file.name}". Try taking a photo directly or using JPEG/PNG.`,
+          { cause: err }
+        );
+      }
+      throw err;
+    }
+  };
+
+  let decoded: {
+    source: CanvasImageSource;
+    srcWidth: number;
+    srcHeight: number;
+    cleanup: () => void;
+  };
 
   if (typeof createImageBitmap === 'function') {
     let bitmap: ImageBitmap | null = null;
     try {
       bitmap = await createImageBitmap(file);
-      source = bitmap;
-      srcWidth = bitmap.width;
-      srcHeight = bitmap.height;
-      cleanup = () => {
-        bitmap?.close();
+      decoded = {
+        source: bitmap,
+        srcWidth: bitmap.width,
+        srcHeight: bitmap.height,
+        cleanup: () => {
+          bitmap?.close();
+        },
       };
     } catch {
-      const loaded = await loadImageFallback(file);
-      source = loaded.image;
-      srcWidth = loaded.image.naturalWidth || loaded.image.width;
-      srcHeight = loaded.image.naturalHeight || loaded.image.height;
-      cleanup = loaded.cleanup;
+      decoded = await loadWithFallback();
     }
   } else {
-    const loaded = await loadImageFallback(file);
-    source = loaded.image;
-    srcWidth = loaded.image.naturalWidth || loaded.image.width;
-    srcHeight = loaded.image.naturalHeight || loaded.image.height;
-    cleanup = loaded.cleanup;
+    decoded = await loadWithFallback();
   }
+
+  const { source, srcWidth, srcHeight, cleanup } = decoded;
 
   try {
     let result = renderBitmapToJpeg(
@@ -317,6 +352,18 @@ function normalizeCurrency(candidate: unknown): string {
   return 'THB';
 }
 
+function normalizeReceiptDate(candidate: unknown): unknown {
+  if (typeof candidate !== 'string') return candidate;
+  const trimmed = candidate.trim();
+  const match = BE_DATE_REGEX.exec(trimmed);
+  if (!match) return trimmed;
+  const year = Number(match[1]);
+  if (year >= 2400 && year <= 2700) {
+    return `${year - 543}-${match[2]}-${match[3]}`;
+  }
+  return trimmed;
+}
+
 export function normalizeScannedEntries(
   rawEntries: unknown,
   context: {
@@ -338,7 +385,12 @@ export function normalizeScannedEntries(
       typeof rec.amount === 'number'
         ? rec.amount
         : typeof rec.amount === 'string'
-          ? Number(rec.amount.replace(/,/g, '').trim())
+          ? Number(
+              rec.amount
+                .replace(/^[A-Za-z]{3}\s*/i, '')
+                .replace(/[฿$,\s]/g, '')
+                .trim()
+            )
           : NaN;
 
     if (
@@ -352,9 +404,10 @@ export function normalizeScannedEntries(
     const amount = roundCurrency(rawAmount);
     if (amount <= 0) continue;
 
+    const normalizedDate = normalizeReceiptDate(rec.date);
     const effectiveDate =
-      isValidIsoDate(rec.date) && rec.date <= context.today
-        ? rec.date
+      isValidIsoDate(normalizedDate) && normalizedDate <= context.today
+        ? normalizedDate
         : context.today;
 
     const note =
